@@ -49,7 +49,10 @@ Deno.serve(async (req) => {
       .select('id, product_id, original_transaction_id, expires_at')
       .eq('user_id', user.id)
       .eq('platform', 'web')
-      .eq('is_active', true)
+      // A subscription whose first payment is still processing is inactive
+      // but alive at Square -- it must be cancellable too, or Square keeps
+      // billing it (payment_state from migration 20261210000300).
+      .or('is_active.eq.true,payment_state.eq.pending')
       .not('original_transaction_id', 'is', null);
     if (error) return json({ error: 'Could not look up your subscription.' }, 500);
     if (!rows?.length) return json({ error: 'No active web subscription to cancel.' }, 404);
