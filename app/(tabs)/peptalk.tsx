@@ -564,6 +564,11 @@ export default function PepTalkScreen() {
           if (ev.type === 'text_delta' && ev.text) {
             accumulated += ev.text;
             updateMessage(placeholderId, { content: accumulated });
+          } else if (ev.type === 'text_replace' && typeof ev.text === 'string' && ev.text.trim()) {
+            // The server took a tool call the model wrote out as text out of
+            // the reply; show the reply as it was saved.
+            accumulated = ev.text;
+            updateMessage(placeholderId, { content: accumulated });
           } else if (ev.type === 'tool_result' && ev.tool && ev.output) {
             const isPending =
               typeof (ev.output as any)?.pending_action_id === 'string' &&

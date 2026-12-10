@@ -1021,6 +1021,8 @@ export function isAIAvailable(): boolean {
 export interface AimeeStreamEvent {
   type:
     | 'text_delta'
+    /** The whole reply so far, cleaned server-side — replaces what streamed. */
+    | 'text_replace'
     | 'tool_use_start'
     | 'tool_use'
     | 'tool_result'
