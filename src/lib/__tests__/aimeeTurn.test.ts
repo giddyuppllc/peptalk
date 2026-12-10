@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { runAimeeTurn, type TurnDeps } from '../aimeeTurn';
+import { cancelAimeeTurn, newAimeeTurn, runAimeeTurn, type TurnDeps } from '../aimeeTurn';
 
 function deps(over: Partial<TurnDeps<string>> = {}) {
   const calls = { local: 0, legacy: 0, shown: [] as string[] };
@@ -119,5 +119,81 @@ describe('every send path on the chat screen goes through runAimeeTurn', () => {
 
   it('no keyword or intent check decides between the AI and the bot', () => {
     expect(src).not.toMatch(/matchAppPrompt|respondAppPrompt|INTENT_PROMPTS/);
+  });
+});
+
+/*
+ * Production chat_messages 2026-12-01: a user sent a second message while the
+ * first was still waiting. The second send aborted the first stream and reset
+ * the single shared "AI answered" flag, so turn 1 ran its fallbacks and the
+ * on-device bot answered it (12:38:54) while the server saved real answers to
+ * both (:56, :59) that turn 1 never showed.
+ */
+describe('turns are independent', () => {
+  it('a second message does not abort the first turn or borrow its flag', async () => {
+    const t1 = newAimeeTurn();
+    const t2 = newAimeeTurn();
+    const c1 = { local: 0 };
+    const c2 = { local: 0 };
+    const run = (t: typeof t1, c: typeof c1, ms: number) =>
+      runAimeeTurn<string>({
+        aiAllowed: true,
+        online: true,
+        stream: async () => {
+          t.output = false;
+          t.controller = new AbortController();
+          await wait(ms);
+          if (t.controller.signal.aborted) return false;
+          t.output = true;
+          return true;
+        },
+        aiProducedOutput: () => t.output,
+        cancelled: () => t.cancelled,
+        abortStream: () => t.controller?.abort(),
+        legacy: async () => null,
+        showAiReply: () => {},
+        local: () => {
+          c.local++;
+        },
+        streamCapMs: 500,
+        legacyCapMs: 100,
+      });
+    const first = run(t1, c1, 80);
+    await wait(10);
+    const second = run(t2, c2, 20);
+    expect(await second).toBe('stream');
+    expect(await first).toBe('stream');
+    expect(c1.local + c2.local).toBe(0);
+  });
+
+  it('a cancelled turn (screen left, logout) ends quietly: no backup, no bot', async () => {
+    const t = newAimeeTurn();
+    const { d, calls } = deps({
+      stream: async () => {
+        t.controller = new AbortController();
+        cancelAimeeTurn(t);
+        return false;
+      },
+      aiProducedOutput: () => t.output,
+      cancelled: () => t.cancelled,
+    });
+    expect(await runAimeeTurn(d)).toBe('cancelled');
+    expect(t.controller?.signal.aborted).toBe(true);
+    expect(calls).toMatchObject({ local: 0, legacy: 0 });
+  });
+
+  it('a timed-out (not cancelled) turn still falls back as before', async () => {
+    const t = newAimeeTurn();
+    const { d, calls } = deps({ stream: async () => false, legacy: async () => null, cancelled: () => t.cancelled });
+    expect(await runAimeeTurn(d)).toBe('local');
+    expect(calls.local).toBe(1);
+  });
+
+  it('the chat screen keeps no single shared stream controller or output flag', () => {
+    const src = readFileSync(join(__dirname, '..', '..', '..', 'app', '(tabs)', 'peptalk.tsx'), 'utf8');
+    expect(src).not.toContain('streamAbortRef');
+    expect(src).not.toContain('aiTurnOutputRef');
+    expect(src.match(/const turn = newAimeeTurn\(\);/g)?.length).toBe(3);
+    expect(src.match(/cancelled: \(\) => turn\.cancelled/g)?.length).toBe(3);
   });
 });

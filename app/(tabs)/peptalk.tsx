@@ -40,7 +40,7 @@ import { checkDoseGuards } from '../../src/services/doseSafety';
 import { confirmDoseGuards } from '../../src/utils/doseGuardPrompt';
 import { PEPTIDES , getPeptideById } from '../../src/data/peptides';
 import { generateLocalBotResponse } from '../../src/services/peptalkBot';
-import { runAimeeTurn } from '../../src/lib/aimeeTurn';
+import { cancelAimeeTurn, newAimeeTurn, runAimeeTurn, type AimeeTurn } from '../../src/lib/aimeeTurn';
 import { MAX_HISTORY_TURNS, wrapObservation } from '../../src/lib/aimeeHistory';
 import {
   generateAIResponse,
@@ -208,15 +208,20 @@ export default function PepTalkScreen() {
   const prefillHandled = useRef(false);
   const messageHandled = useRef(false);
   const flatListRef = useRef<FlatList>(null);
-  // Abort controller for the in-flight Aimee SSE stream. When the chat
-  // screen unmounts (user navigates away mid-response), we abort the
-  // fetch so late client_action events don't fire router.push / store
-  // writes on a dead component.
-  const streamAbortRef = useRef<AbortController | null>(null);
-  // Set as soon as the AI puts anything on screen this turn (text, a card, a
-  // notice). runAimeeTurn reads it: once the AI has started a reply, nothing
-  // else — backup endpoint or on-device bot — may add to it.
-  const aiTurnOutputRef = useRef(false);
+  // Every Aimee turn still in flight. When the chat screen unmounts (user
+  // navigates away mid-response) or the user logs out, each is cancelled and
+  // its stream aborted, so late client_action events don't fire router.push /
+  // store writes on a dead component — and the cancelled turn does not hand
+  // over to the backup endpoint or the on-device bot either.
+  //
+  // One entry PER TURN. This used to be a single controller plus a single
+  // "AI put something on screen" flag shared by every turn: sending a second
+  // message while the first was still waiting aborted the first stream AND
+  // reset the flag, so the first turn ran its fallbacks and the on-device bot
+  // answered it, while the server saved the real answer nobody saw
+  // (chat_messages 2026-12-01: bot reply at 12:38:54 quoting the first
+  // message, the server's answers to both at :56 and :59).
+  const activeTurnsRef = useRef(new Set<AimeeTurn>());
   // §voice — when a transcript arrived via `?speak=1`, we keep this ref
   // armed until the next bot reply finishes streaming, then speak it
   // once via expo-speech. Disarming after the first reply prevents
@@ -259,8 +264,10 @@ export default function PepTalkScreen() {
   }, [messages]);
 
   useEffect(() => {
+    const turns = activeTurnsRef.current;
     return () => {
-      streamAbortRef.current?.abort();
+      for (const turn of turns) cancelAimeeTurn(turn);
+      turns.clear();
     };
   }, []);
 
@@ -502,9 +509,9 @@ export default function PepTalkScreen() {
    * non-streaming path or the local bot.
    */
   const streamAimeeResponse = useCallback(
-    async (text: string, context: EnhancedBotContext): Promise<boolean> => {
+    async (text: string, context: EnhancedBotContext, turn: AimeeTurn): Promise<boolean> => {
       const placeholderId = msgId('bot-stream');
-      aiTurnOutputRef.current = false;
+      turn.output = false;
       const placeholder: ChatMessage = {
         id: placeholderId,
         role: 'bot',
@@ -520,12 +527,11 @@ export default function PepTalkScreen() {
       let sawAnyEvent = false;
       let stillStreaming = true;
 
-      // New stream → cancel any prior in-flight one, then create a fresh
-      // controller for this run. Storing in a ref so the unmount cleanup
-      // can call .abort() without recreating the listener.
-      streamAbortRef.current?.abort();
+      // This turn's own controller. An earlier turn still in flight keeps
+      // its stream — a second message must not cost the first its answer.
       const controller = new AbortController();
-      streamAbortRef.current = controller;
+      turn.controller = controller;
+      activeTurnsRef.current.add(turn);
       // See AIMEE_STREAM_FIRST_EVENT_MS. Aborting makes the iterator end
       // quietly: with no event seen the caller falls back; with text on the
       // bubble it is kept.
@@ -539,7 +545,11 @@ export default function PepTalkScreen() {
       // this, late text_delta events would write into the chat
       // store post-logout. P1 from Wave 76.11 logout audit.
       try {
-        (globalThis as any).__peptalkActiveAimeeAbort = () => controller.abort();
+        const turns = activeTurnsRef.current;
+        (globalThis as any).__peptalkActiveAimeeAbort = () => {
+          for (const t of turns) cancelAimeeTurn(t);
+          turns.clear();
+        };
       } catch { /* ignore */ }
 
       try {
@@ -559,7 +569,7 @@ export default function PepTalkScreen() {
             ev.type === 'client_action' ||
             ev.type === 'denied'
           ) {
-            aiTurnOutputRef.current = true;
+            turn.output = true;
           }
           if (ev.type === 'text_delta' && ev.text) {
             accumulated += ev.text;
@@ -795,12 +805,14 @@ export default function PepTalkScreen() {
       setTyping(true);
       const context = buildContext();
       setTyping(false);
+      const turn = newAimeeTurn();
       void runAimeeTurn({
         aiAllowed: useAI,
         online: isDeviceOnline,
-        stream: () => streamAimeeResponse(modelText, context),
-        aiProducedOutput: () => aiTurnOutputRef.current,
-        abortStream: () => streamAbortRef.current?.abort(),
+        stream: () => streamAimeeResponse(modelText, context, turn),
+        aiProducedOutput: () => turn.output,
+        cancelled: () => turn.cancelled,
+        abortStream: () => turn.controller?.abort(),
         legacy: () => {
           setTyping(true);
           return generateAIResponse(modelText, context);
@@ -826,7 +838,8 @@ export default function PepTalkScreen() {
         streamCapMs: AIMEE_STREAM_HARD_CAP_MS + 5_000,
         legacyCapMs: AIMEE_RESPONSE_TIMEOUT_MS,
       }).finally(() => {
-        if (aiTurnOutputRef.current) setTyping(false);
+        activeTurnsRef.current.delete(turn);
+        if (turn.output) setTyping(false);
       });
     }
   }, [
@@ -873,12 +886,14 @@ export default function PepTalkScreen() {
     // screen. Offline skips the network entirely — waiting out both timeouts
     // behind the offline banner is what Jamie screenshotted.
     setTyping(false);
+    const turn = newAimeeTurn();
     await runAimeeTurn({
       aiAllowed: useAI,
       online: isDeviceOnline,
-      stream: () => streamAimeeResponse(text, context),
-      aiProducedOutput: () => aiTurnOutputRef.current,
-      abortStream: () => streamAbortRef.current?.abort(),
+      stream: () => streamAimeeResponse(text, context, turn),
+      aiProducedOutput: () => turn.output,
+      cancelled: () => turn.cancelled,
+      abortStream: () => turn.controller?.abort(),
       legacy: () => {
         setTyping(true);
         return generateAIResponse(text, context);
@@ -909,7 +924,8 @@ export default function PepTalkScreen() {
       streamCapMs: AIMEE_STREAM_HARD_CAP_MS + 5_000,
       legacyCapMs: AIMEE_RESPONSE_TIMEOUT_MS,
     });
-    if (aiTurnOutputRef.current) setTyping(false);
+    activeTurnsRef.current.delete(turn);
+    if (turn.output) setTyping(false);
   }, [
     inputText,
     addMessage,
@@ -938,12 +954,14 @@ export default function PepTalkScreen() {
       const context = buildContext();
 
       setTyping(false);
+      const turn = newAimeeTurn();
       await runAimeeTurn({
         aiAllowed: useAI,
         online: isDeviceOnline,
-        stream: () => streamAimeeResponse(reply, context),
-        aiProducedOutput: () => aiTurnOutputRef.current,
-        abortStream: () => streamAbortRef.current?.abort(),
+        stream: () => streamAimeeResponse(reply, context, turn),
+        aiProducedOutput: () => turn.output,
+        cancelled: () => turn.cancelled,
+        abortStream: () => turn.controller?.abort(),
         legacy: () => {
           setTyping(true);
           return generateAIResponse(reply, context);
@@ -974,7 +992,8 @@ export default function PepTalkScreen() {
         streamCapMs: AIMEE_STREAM_HARD_CAP_MS + 5_000,
         legacyCapMs: AIMEE_RESPONSE_TIMEOUT_MS,
       });
-      if (aiTurnOutputRef.current) setTyping(false);
+      activeTurnsRef.current.delete(turn);
+      if (turn.output) setTyping(false);
     },
     [addMessage, setTyping, buildContext, useAI, isDeviceOnline, handleBotResponse, streamAimeeResponse],
   );
