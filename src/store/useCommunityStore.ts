@@ -837,6 +837,20 @@ export const useCommunityStore = create<CommunityState>()((set, get) => ({
     try {
       const res = await authedFetch<any>('community-report', input);
       if (res?.error) return { ok: false, error: res.error };
+      // The reporter stops seeing what they reported (the feed views exclude
+      // it server-side from the next load); drop it locally now so it does
+      // not linger until then. Everyone else still sees it until an admin
+      // acts -- reports no longer auto-delete.
+      if (input.postId) {
+        set({ posts: get().posts.filter((p) => p.id !== input.postId) });
+      } else if (input.commentId) {
+        const details = get().postDetails;
+        const next: typeof details = {};
+        for (const [k, d] of Object.entries(details)) {
+          next[k] = { ...d, comments: (d.comments ?? []).filter((c) => c.id !== input.commentId) };
+        }
+        set({ postDetails: next });
+      }
       return { ok: true };
     } catch (err: any) {
       return { ok: false, error: err?.message ?? 'Failed' };

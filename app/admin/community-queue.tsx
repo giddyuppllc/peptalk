@@ -1,8 +1,8 @@
 /**
  * Admin moderation queue — open reports + pending topic suggestions.
  *
- * Gated to admins (BETA_TESTER_EMAILS allowlist). Queries directly via
- * RLS — service-role calls happen via the community-moderate edge fn.
+ * Gated to admins (ADMIN_EMAILS, enforced server-side). Reads and actions
+ * both go through the community-moderate edge function (service role).
  *
  * Two tabs: Reports (pending) + Topic suggestions (pending_review).
  */
@@ -32,6 +32,8 @@ interface ReportRow {
   // client-readable (migration 20261210000100).
   post_snapshot?: { id: string; title: string; body: string; is_deleted: boolean } | null;
   comment_snapshot?: { id: string; body: string; is_deleted: boolean } | null;
+  /** Distinct members with a pending report on the same post / comment. */
+  reporter_count?: number;
 }
 
 /**
@@ -78,45 +80,22 @@ export default function CommunityAdminQueue() {
     setLoading(true);
     setError(false);
     try {
+      // Read through community-moderate (service role, admin-gated). Reading
+      // with this device's own client returned only the reports the admin had
+      // filed themself -- RLS scopes community_reports to the reporter.
       const { supabase } = await import('../../src/services/supabase');
-
-      const { data: reportRows, error: reportsError } = await (supabase as any)
-        .from('community_reports')
-        .select(`
-          id, reporter_id, reason, notes, status, created_at,
-          post_id, comment_id,
-          post_snapshot:community_posts!community_reports_post_id_fkey ( id, title, body, is_deleted ),
-          comment_snapshot:community_comments!community_reports_comment_id_fkey ( id, body, is_deleted )
-        `)
-        .eq('status', 'pending')
-        .order('created_at', { ascending: false })
-        .limit(100);
-
-      const { data: topicRows, error: topicsError } = await (supabase as any)
-        .from('community_topics')
-        .select('id, slug, name, description, status, suggested_by, created_at')
-        .eq('status', 'pending_review')
-        .order('created_at', { ascending: false });
-
-      const { data: liveRows, error: liveError } = await (supabase as any)
-        .from('community_live_message_reports')
-        .select(`
-          id, message_id, reason, status, created_at,
-          message_snapshot:community_live_messages!community_live_message_reports_message_id_fkey ( id, body, user_id, is_deleted, event_id )
-        `)
-        .eq('status', 'pending')
-        .order('created_at', { ascending: false })
-        .limit(100);
-
-      if (reportsError || topicsError || liveError) {
+      const { data, error: listError } = await (supabase as any).functions.invoke('community-moderate', {
+        body: { action: 'list' },
+      });
+      if (listError || !data || data.error) {
         setError(true);
         setReports([]);
         setTopics([]);
         setLiveReports([]);
       } else {
-        setReports(reportRows ?? []);
-        setTopics(topicRows ?? []);
-        setLiveReports(liveRows ?? []);
+        setReports(data.reports ?? []);
+        setTopics(data.topics ?? []);
+        setLiveReports(data.liveReports ?? []);
       }
     } catch (err) {
       if (__DEV__) console.warn('[admin/community-queue]', err);
@@ -225,6 +204,7 @@ export default function CommunityAdminQueue() {
                       </Text>
                     </View>
                     <Text style={[styles.timestamp, { color: t.textSecondary }]}>
+                      {(r.reporter_count ?? 1) > 1 ? `${r.reporter_count} reports · ` : ''}
                       {new Date(r.created_at).toLocaleString()}
                     </Text>
                   </View>

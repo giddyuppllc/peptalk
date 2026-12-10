@@ -13,6 +13,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { reportError } from '../_shared/sentry.ts';
+import { withReporterCounts } from '../_shared/reportCounts.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SUPABASE_SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
@@ -67,13 +68,71 @@ Deno.serve(async (req) => {
     const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
     const nowIso = new Date().toISOString();
 
+    // ── Queue read ───────────────────────────────────────────────────────
+    // The admin screen used to read community_reports / community_topics /
+    // community_live_message_reports with the ADMIN'S OWN client, where RLS
+    // only returns the reports that admin filed and only approved topics --
+    // so the queue showed (almost) nothing. Reports no longer auto-delete at
+    // 3 (migration 20261210000400), which makes this queue the only path, so
+    // it now reads with the service role behind the admin gate above.
+    if (action === 'list') {
+      const [rep, top, live] = await Promise.all([
+        admin
+          .from('community_reports')
+          .select(`
+            id, reporter_id, reason, notes, status, created_at,
+            post_id, comment_id,
+            post_snapshot:community_posts!community_reports_post_id_fkey ( id, title, body, is_deleted ),
+            comment_snapshot:community_comments!community_reports_comment_id_fkey ( id, body, is_deleted )
+          `)
+          .eq('status', 'pending')
+          .order('created_at', { ascending: false })
+          .limit(200),
+        admin
+          .from('community_topics')
+          .select('id, slug, name, description, status, suggested_by, created_at')
+          .eq('status', 'pending_review')
+          .order('created_at', { ascending: false }),
+        admin
+          .from('community_live_message_reports')
+          .select(`
+            id, message_id, reason, status, created_at,
+            message_snapshot:community_live_messages!community_live_message_reports_message_id_fkey ( id, body, user_id, is_deleted, event_id )
+          `)
+          .eq('status', 'pending')
+          .order('created_at', { ascending: false })
+          .limit(100),
+      ]);
+      if (rep.error || top.error || live.error) {
+        throw rep.error ?? top.error ?? live.error;
+      }
+      return json({
+        reports: withReporterCounts(rep.data ?? []),
+        topics: top.data ?? [],
+        liveReports: live.data ?? [],
+      });
+    }
+
     if (action === 'dismiss') {
       const reportId = String(body?.reportId ?? '');
       if (!reportId) return json({ error: 'reportId required' }, 400);
-      const { error } = await admin
+      // Dismiss every pending report against the same target, not just this
+      // row -- with several reporters the rest would sit pending forever
+      // (same sweep 'delete' already does).
+      const { data: rep } = await admin
+        .from('community_reports')
+        .select('post_id, comment_id')
+        .eq('id', reportId)
+        .maybeSingle();
+      if (!rep) return json({ error: 'Report not found' }, 404);
+      let q = admin
         .from('community_reports')
         .update({ status: 'dismissed', resolved_at: nowIso, resolved_by: user.id })
-        .eq('id', reportId);
+        .eq('status', 'pending');
+      q = rep.post_id ? q.eq('post_id', rep.post_id)
+        : rep.comment_id ? q.eq('comment_id', rep.comment_id)
+        : q.eq('id', reportId);
+      const { error } = await q;
       if (error) throw error;
       return json({ ok: true });
     }
