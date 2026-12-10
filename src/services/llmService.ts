@@ -21,6 +21,7 @@
 // drops the SDK from the release bundle entirely.
 import { Platform } from 'react-native';
 import { buildModelHistory } from '../lib/aimeeHistory';
+import { resolveStreamingFetch } from '../lib/streamingFetch';
 import { fetchWithTimeout } from '../lib/withTimeout';
 import { ChatMessage, EnhancedBotContext } from '../types';
 import { ensureAiConsent } from '../utils/ensureAiConsent';
@@ -1123,7 +1124,11 @@ export async function* generateAIResponseStream(
     // that stays open for the length of Aimee's reply. A 60s abort would cut
     // off a long answer mid-sentence. If this needs bounding, bound the time to
     // FIRST BYTE, not the whole body.
-    res = await fetch(`${SUPABASE_URL}/functions/v1/aimee-chat-stream`, {
+    // expo/fetch on native: RN's own fetch cannot stream a response body, so
+    // the reply arrived all at once at the end of the turn — or, past 35 s,
+    // not at all (see lib/streamingFetch).
+    const streamFetch = await resolveStreamingFetch(Platform.OS);
+    res = await streamFetch(`${SUPABASE_URL}/functions/v1/aimee-chat-stream`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${session.access_token}`,
