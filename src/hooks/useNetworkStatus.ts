@@ -10,6 +10,7 @@
  */
 
 import { useEffect, useState } from 'react';
+import { Platform } from 'react-native';
 
 type NetInfoState = {
   isConnected: boolean | null;
@@ -21,8 +22,34 @@ type NetInfoModule = {
   fetch: () => Promise<NetInfoState>;
 };
 
-let NetInfo: NetInfoModule | null = null;
-try {
+/**
+ * 2026-12-10: on the web, NetInfo is not used at all. Its web reachability probe (HEAD /) is fired by several
+ * listeners at once; each new probe aborts the previous one and an aborted probe marks the internet unreachable,
+ * so the PWA settled on "offline" with the network fine (seen live: 3 aborted + 1 × 200, banner stuck). Because
+ * the chat skips the network when offline, every web user got the on-device bot instead of Aimee. Browsers already
+ * know: navigator.onLine plus the window online/offline events.
+ */
+const IS_WEB = Platform.OS === 'web' && typeof window !== 'undefined';
+
+/** Browser connectivity as a NetInfo-shaped module (no network probe). Exported for tests. */
+export function browserNetInfo(win: Pick<Window, 'addEventListener' | 'removeEventListener'> & { navigator: { onLine: boolean } }): NetInfoModule {
+  const state = (): NetInfoState => ({ isConnected: win.navigator.onLine !== false, isInternetReachable: null });
+  return {
+    fetch: () => Promise.resolve(state()),
+    addEventListener: (cb) => {
+      const fire = () => cb(state());
+      win.addEventListener('online', fire);
+      win.addEventListener('offline', fire);
+      return () => {
+        win.removeEventListener('online', fire);
+        win.removeEventListener('offline', fire);
+      };
+    },
+  };
+}
+
+let NetInfo: NetInfoModule | null = IS_WEB ? browserNetInfo(window) : null;
+if (!NetInfo) try {
    
   const mod = require('@react-native-community/netinfo');
   NetInfo = (mod?.default ?? mod) as NetInfoModule;
