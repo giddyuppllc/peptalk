@@ -42,11 +42,10 @@ export async function recognizeLabPhoto(uri: string): Promise<LabOcrResult> {
     // and POST it to the edge function. PDFs require a render-to-image
     // step first which is out of scope here — manual paste-text is the
     // fall-through for PDF inputs.
-    // Wave 76.51: import from /legacy — see app/pantry/scan.tsx for context.
-    const FileSystem: any = await import('expo-file-system/legacy');
-    const base64 = await FileSystem.readAsStringAsync(uri, {
-      encoding: 'base64',
-    });
+    // lib/imageBase64 reads the photo on native AND the PWA (expo-file-system
+    // has no readAsStringAsync on web, so lab OCR always failed there).
+    const { readImageAsBase64 } = await import('../lib/imageBase64');
+    const base64 = await readImageAsBase64(uri);
 
     const { data, error } = await (supabase as any).functions.invoke(
       'lab-scan',

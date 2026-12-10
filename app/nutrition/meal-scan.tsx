@@ -88,10 +88,10 @@ async function detectFoodsFromPhoto(photoUri: string): Promise<DetectResult> {
   if (!(await ensureAiConsent())) return { status: 'no_consent' };
   try {
     const { supabase } = await import('../../src/services/supabase');
-    // Convert file URI → base64 for the edge function
-    // Wave 76.51: import from /legacy — see app/pantry/scan.tsx for context.
-    const FileSystem: any = await import('expo-file-system/legacy');
-    const base64 = await FileSystem.readAsStringAsync(photoUri, { encoding: 'base64' });
+    // Photo URI → bare base64 for the edge function, on native and the PWA
+    // (see lib/imageBase64 — expo-file-system cannot read files on web).
+    const { readImageAsBase64 } = await import('../../src/lib/imageBase64');
+    const base64 = await readImageAsBase64(photoUri);
 
     const { data, error } = await (supabase as any).functions.invoke('food-scan', {
       body: { imageBase64: base64 },

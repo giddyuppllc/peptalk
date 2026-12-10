@@ -15,6 +15,7 @@ import { V3DetailShell, GlassCard } from '../../src/components/v3';
 import { useV3Theme } from '../../src/theme/V3ThemeProvider';
 import { tapLight, tapMedium } from '../../src/utils/haptics';
 import { useProgressPhotosStore } from '../../src/store/useProgressPhotosStore';
+import { persistProgressPhoto } from '../../src/lib/progressPhotoFile';
 
 function todayKey(): string {
   const d = new Date();
@@ -108,7 +109,7 @@ export default function ProgressPhotosScreen() {
     }
   };
 
-  const handleSavePending = () => {
+  const handleSavePending = async () => {
     // The same modal now serves two jobs: captioning a brand-new photo, and
     // correcting the caption on one already saved.
     if (editingId) {
@@ -119,8 +120,11 @@ export default function ProgressPhotosScreen() {
       return;
     }
     if (!pendingUri) return;
+    // The picker's URI does not last (a blob: URL on the PWA, a cache file on
+    // native) — store a durable copy (lib/progressPhotoFile).
+    const uri = await persistProgressPhoto(pendingUri);
     addPhoto({
-      uri: pendingUri,
+      uri,
       date: todayKey(),
       caption: caption.trim() || undefined,
       sharedToCommunity: false,

@@ -15,6 +15,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { resolveEffectiveTier } from '../_shared/effectiveTier.ts';
 import { reportError } from '../_shared/sentry.ts';
+import { parseImageInput, toDataUrl } from '../_shared/imageInput.ts';
 
 // 2026-05-17 vision routing fix: see food-scan for full rationale.
 // Grok-4.3 doesn't accept image inputs; OpenAI gpt-4o-mini does and
@@ -131,7 +132,10 @@ Deno.serve(async (req) => {
     if (contentLength > 10_000_000) {
       return jsonResp({ error: 'Request too large' }, 413);
     }
-    const { imageBase64 } = await req.json();
+    const { imageBase64: rawImage } = await req.json();
+    // Bare base64 or a whole data URL (the PWA camera sent the latter) — see _shared/imageInput.
+    const image = typeof rawImage === 'string' ? parseImageInput(rawImage) : null;
+    const imageBase64 = image?.base64;
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       return jsonResp({ error: 'No image provided' }, 400);
     }
@@ -178,7 +182,7 @@ Deno.serve(async (req) => {
               { type: 'text', text: LAB_SCAN_PROMPT },
               {
                 type: 'image_url',
-                image_url: { url: `data:image/jpeg;base64,${imageBase64}` },
+                image_url: { url: toDataUrl({ base64: imageBase64, mediaType: image?.mediaType ?? 'image/jpeg' }) },
               },
             ],
           },

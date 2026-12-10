@@ -19,6 +19,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { resolveEffectiveTier } from '../_shared/effectiveTier.ts';
 import { reportError } from '../_shared/sentry.ts';
+import { parseImageInput, toDataUrl } from '../_shared/imageInput.ts';
 
 // 2026-05-20 vision routing fix: Grok-4.x does not accept image inputs
 // (food-scan caught this 2026-05-17, this fn was missed). Route to
@@ -235,7 +236,10 @@ Deno.serve(async (req) => {
       );
     }
 
-    const { imageBase64 } = await req.json();
+    const { imageBase64: rawImage } = await req.json();
+    // Bare base64 or a whole data URL (the PWA camera sent the latter) — see _shared/imageInput.
+    const image = typeof rawImage === 'string' ? parseImageInput(rawImage) : null;
+    const imageBase64 = image?.base64;
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       return new Response(JSON.stringify({ error: 'No image provided' }), {
         status: 400,
@@ -308,7 +312,7 @@ Deno.serve(async (req) => {
               {
                 type: 'image_url',
                 image_url: {
-                  url: `data:image/jpeg;base64,${imageBase64}`,
+                  url: toDataUrl({ base64: imageBase64, mediaType: image?.mediaType ?? 'image/jpeg' }),
                 },
               },
             ],

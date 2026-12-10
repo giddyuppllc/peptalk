@@ -18,6 +18,7 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { GradientButton } from '../../src/components/GradientButton';
+import { createWebBarcodeDetector, firstBarcode, type WebBarcodeDetector } from '../../src/lib/webBarcode';
 import {
   Colors,
   Spacing,
@@ -712,9 +713,11 @@ interface BarcodeScannerProps {
   visible: boolean;
   onClose: () => void;
   onScanned: (food: UnifiedFood) => void;
+  /** Web without barcode support: offer the photo scan instead. */
+  onTakePhoto: () => void;
 }
 
-function BarcodeScannerModal({ visible, onClose, onScanned }: BarcodeScannerProps) {
+function BarcodeScannerModal({ visible, onClose, onScanned, onTakePhoto }: BarcodeScannerProps) {
   // Scanner cutout is sized off the LIVE window — a rotation while the scanner
   // is open must resize the aiming box, or it no longer matches where the
   // camera is actually reading.
@@ -723,6 +726,23 @@ function BarcodeScannerModal({ visible, onClose, onScanned }: BarcodeScannerProp
   const [, setScanning] = useState(false);
   const [lookingUp, setLookingUp] = useState(false);
   const lastScannedRef = useRef<string>('');
+  // Web: expo-camera only reads QR codes there, so retail barcodes are read
+  // with the browser's BarcodeDetector (lib/webBarcode). undefined = still
+  // checking; null = this browser cannot read barcodes (Safari on iOS).
+  const isWeb = Platform.OS === 'web';
+  const cameraRef = useRef<CameraView>(null);
+  const [webDetector, setWebDetector] = useState<WebBarcodeDetector | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (!visible || !isWeb) return;
+    let alive = true;
+    void createWebBarcodeDetector().then((d) => {
+      if (alive) setWebDetector(d);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [visible, isWeb]);
 
   // Reset state when modal opens
   useEffect(() => {
@@ -758,7 +778,67 @@ function BarcodeScannerModal({ visible, onClose, onScanned }: BarcodeScannerProp
     }
   }, [lookingUp, onScanned, onClose]);
 
+  // Web: sample a frame every 600 ms and look for a barcode in it.
+  useEffect(() => {
+    if (!visible || !isWeb || !webDetector || !permission?.granted || lookingUp) return;
+    let stopped = false;
+    let busy = false;
+    const timer = setInterval(async () => {
+      if (stopped || busy || !cameraRef.current) return;
+      busy = true;
+      try {
+        const frame = await cameraRef.current.takePictureAsync({ imageType: 'jpg', quality: 0.6, base64: false });
+        if (frame?.uri && !stopped) {
+          const blob = await (await fetch(frame.uri)).blob();
+          const code = firstBarcode(await webDetector.detect(blob));
+          if (code && !stopped) void handleBarcodeScanned({ data: code, type: 'web' });
+        }
+      } catch {
+        // Camera not ready yet, or an unreadable frame — try the next one.
+      } finally {
+        busy = false;
+      }
+    }, 600);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [visible, isWeb, webDetector, permission?.granted, lookingUp, handleBarcodeScanned]);
+
   if (!visible) return null;
+
+  if (isWeb && webDetector === null) {
+    return (
+      <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+        <View style={styles.scannerContainer}>
+          <View style={styles.scannerHeaderAbsolute}>
+            <SafeAreaView edges={['top']}>
+              <View style={styles.scannerHeaderRow}>
+                <TouchableOpacity onPress={onClose} style={styles.scannerCloseBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Close"
+                >
+                  <Ionicons name="close" size={28} color="#fff" />
+                </TouchableOpacity>
+                <Text style={styles.scannerTitle}>Scan Barcode</Text>
+                <View style={{ width: 40 }} />
+              </View>
+            </SafeAreaView>
+          </View>
+          <View style={styles.scannerPermission}>
+            <Ionicons name="barcode-outline" size={60} color={Colors.darkTextSecondary} />
+            <Text style={styles.scannerPermText}>
+              This browser can't read barcodes. Search for the food by name, or take a photo of it.
+            </Text>
+            <GradientButton label="Take a photo" onPress={onTakePhoto} />
+            <TouchableOpacity onPress={onClose} accessibilityRole="button" accessibilityLabel="Search by name" style={{ marginTop: 16, padding: 8 }}>
+              <Text style={styles.scannerPermText}>Search by name</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+    );
+  }
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
@@ -789,14 +869,19 @@ function BarcodeScannerModal({ visible, onClose, onScanned }: BarcodeScannerProp
         ) : (
           <>
             {/* Full screen camera */}
-            <CameraView
-              style={StyleSheet.absoluteFillObject}
-              facing="back"
-              barcodeScannerSettings={{
-                barcodeTypes: ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'],
-              }}
-              onBarcodeScanned={lookingUp ? undefined : handleBarcodeScanned}
-            />
+            {isWeb ? (
+              // Frames are read by the BarcodeDetector loop above.
+              <CameraView ref={cameraRef} style={StyleSheet.absoluteFillObject} facing="back" />
+            ) : (
+              <CameraView
+                style={StyleSheet.absoluteFillObject}
+                facing="back"
+                barcodeScannerSettings={{
+                  barcodeTypes: ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'],
+                }}
+                onBarcodeScanned={lookingUp ? undefined : handleBarcodeScanned}
+              />
+            )}
 
             {/* Header floating over camera */}
             <View style={styles.scannerHeaderAbsolute}>
@@ -1702,6 +1787,12 @@ export default function FoodSearchScreen() {
         visible={scannerVisible}
         onClose={() => setScannerVisible(false)}
         onScanned={handleBarcodeScanned}
+        onTakePhoto={() => {
+          setScannerVisible(false);
+          // Same gate as the Meal scan quick action.
+          if (hasMealScan) router.push('/nutrition/meal-scan' as any);
+          else setPaywallFeature('meal_scan');
+        }}
       />
 
       {/* Custom Food Creator */}

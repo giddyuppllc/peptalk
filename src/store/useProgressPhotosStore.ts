@@ -1,8 +1,9 @@
 /**
  * Progress photos store — Master Refactor Plan v3.1 §5.2 + §13.5.
  *
- * Local-first photo log. URIs point to expo-image-picker copies stored
- * in the app's document directory; the store keeps metadata
+ * Local-first photo log. URIs point to our own copies (lib/progressPhotoFile):
+ * a file in documentDirectory/progress-photos/ on native, a JPEG data URL on
+ * the PWA. Older records may still hold a picker URI. The store keeps metadata
  * (caption, weight at time, date) so the user can scrub a trend.
  *
  * Privacy: §13.5 says `progressPhotos` defaults false on community
@@ -13,10 +14,11 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import { secureStorage } from '../services/secureStorage';
+import { discardProgressPhoto } from '../lib/progressPhotoFile';
 
 export interface ProgressPhoto {
   id: string;
-  /** Local file URI from expo-image-picker. */
+  /** Our durable copy: a documentDirectory file (native) or a data URL (web). */
   uri: string;
   /** YYYY-MM-DD. */
   date: string;
@@ -60,8 +62,11 @@ export const useProgressPhotosStore = create<PhotosState & PhotosActions>()(
         return photo;
       },
 
-      removePhoto: (id) =>
-        set({ photos: get().photos.filter((p) => p.id !== id) }),
+      removePhoto: (id) => {
+        const gone = get().photos.find((p) => p.id === id);
+        set({ photos: get().photos.filter((p) => p.id !== id) });
+        if (gone) void discardProgressPhoto(gone.uri);
+      },
 
       updatePhoto: (id, patch) =>
         set({
@@ -79,7 +84,11 @@ export const useProgressPhotosStore = create<PhotosState & PhotosActions>()(
           ),
         }),
 
-      clearAll: () => set({ photos: [] }),
+      clearAll: () => {
+        const all = get().photos;
+        set({ photos: [] });
+        for (const p of all) void discardProgressPhoto(p.uri);
+      },
     }),
     {
       name: 'peptalk-progress-photos-v1',

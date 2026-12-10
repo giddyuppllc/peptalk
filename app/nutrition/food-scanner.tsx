@@ -5,6 +5,7 @@
 
 import React, { useEffect, useState, useRef } from 'react';
 import { fetchWithTimeout } from '../../src/lib/withTimeout';
+import { readImageAsBase64, stripDataUrlPrefix } from '../../src/lib/imageBase64';
 import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, ActivityIndicator, Image, Linking, Modal, KeyboardAvoidingView, Platform } from 'react-native';
 import { Alert } from '../../src/lib/alert';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -197,19 +198,29 @@ export default function FoodScannerScreen() {
         base64: true,
         quality: 0.4,
         exif: false,
+        // Web only (ignored on native): the default is PNG, which ignores
+        // `quality` and comes out several MB.
+        imageType: 'jpg',
       });
       if (pic?.base64) {
+        // On web `base64` is the whole data URL ("data:image/…;base64,…");
+        // sending it as-is gave the vision call a doubled prefix. Bare base64
+        // everywhere, and on web a bounded JPEG (lib/imageBase64).
+        const base64 =
+          Platform.OS === 'web' && pic.uri
+            ? await readImageAsBase64(pic.uri)
+            : stripDataUrlPrefix(pic.base64);
         // Rough size guard: base64 is ~4/3 the binary size; > ~5MB base64 will
         // start hitting edge-function / fetch limits on slow connections.
-        if (pic.base64.length > 5_000_000) {
+        if (base64.length > 5_000_000) {
           Alert.alert(
             'Photo too large',
             'Please retake the photo — your camera produced an image too large to analyze.',
           );
           return;
         }
-        setPhoto(`data:image/jpeg;base64,${pic.base64}`);
-        analyzeFoodPhoto(pic.base64);
+        setPhoto(`data:image/jpeg;base64,${base64}`);
+        analyzeFoodPhoto(base64);
       }
     } catch {
       Alert.alert('Error', 'Failed to take photo. Please try again.');
@@ -244,19 +255,26 @@ export default function FoodScannerScreen() {
       });
       if (result.canceled || !result.assets?.[0]) return;
       const asset = result.assets[0];
-      if (!asset.base64) {
+      // On web the picker ignores `quality`; re-encode to a bounded JPEG there.
+      const picked =
+        Platform.OS === 'web' && asset.uri
+          ? await readImageAsBase64(asset.uri)
+          : asset.base64
+            ? stripDataUrlPrefix(asset.base64)
+            : '';
+      if (!picked) {
         Alert.alert('Error', 'Could not read that photo. Please try another.');
         return;
       }
-      if (asset.base64.length > 5_000_000) {
+      if (picked.length > 5_000_000) {
         Alert.alert(
           'Photo too large',
           'Please choose a smaller photo — that one is too large to analyze.',
         );
         return;
       }
-      setPhoto(`data:image/jpeg;base64,${asset.base64}`);
-      analyzeFoodPhoto(asset.base64);
+      setPhoto(`data:image/jpeg;base64,${picked}`);
+      analyzeFoodPhoto(picked);
     } catch {
       Alert.alert('Error', 'Could not open your photo library. Please try again.');
     }
