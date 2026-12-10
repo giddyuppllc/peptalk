@@ -119,6 +119,29 @@ describe('free tier is answers-only', () => {
     expect(chat).toContain('Never say you');
     expect(chat).toContain('or will do, any of those things');
   });
+
+  /*
+   * The system prompt and the per-round trailer both told the model to CALL
+   * summarize_pattern / get_user_metrics — on a tier offered no tools. It wrote
+   * the calls out as text ("invoke summarize_pattern with 0 parameters") and
+   * that was saved as the whole answer: 8 production replies, plus ~20 "I'll
+   * pull your trends now." with nothing after, every one on free (10-13..12-08).
+   */
+  it('tells Aimee she has no lookup tools either, and never writes a tool call out', () => {
+    expect(chat).toContain('You also have NO lookup tools on this plan');
+    expect(chat).toContain('Never write a tool call out as text');
+  });
+
+  it('free rounds end on the no-tools trailer, not "Call a tool when one fits"', () => {
+    const code = codeOnly(chat);
+    expect(code).toContain('const trailer = canUseTools ? SAFETY_TRAILER : SAFETY_TRAILER_NO_TOOLS;');
+    expect(code).not.toContain('content: SAFETY_TRAILER }');
+    const prompt = read('supabase/functions/aimee-chat-stream/_prompt.ts');
+    const start = prompt.indexOf('export const SAFETY_TRAILER_NO_TOOLS');
+    const noTools = prompt.slice(start, prompt.indexOf('`;', start));
+    expect(noTools).toContain('You have no tools in this conversation');
+    expect(noTools).not.toContain('Call a tool');
+  });
 });
 
 describe('the meter cannot disagree with the gate', () => {

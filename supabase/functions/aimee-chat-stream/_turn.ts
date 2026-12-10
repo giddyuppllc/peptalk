@@ -10,8 +10,37 @@
  * call ended the turn silently.
  */
 
+/**
+ * A tool call written out as prose instead of made: "invoke summarize_pattern
+ * with 0 parameters", "run tool get_user_metrics with  is true", "call tool
+ * suggest_workout with is today". Production chat_messages 2026-10-13..12-04
+ * held 8 of these as the whole saved answer — every one on the free plan, where
+ * the model is offered NO tools but the prompt still told it to call them.
+ */
+const PSEUDO_TOOL_CALL =
+  /(?:^|\s)(?:invoke|invoking|run(?:ning)? tool|call(?:ing)? tool|tool call|function call|calling)\s+`?(?:suggest_workout|summarize_pattern|get_user_metrics|draft_meal_template|propose_log_field|log_meal|log_dose|log_water|log_appetite|schedule_workout|open_dosing_calculator|navigate_to_screen|add_to_pantry)\b[^\n]*/gi;
+
+/** True when the text contains a tool call written out as prose. */
+export function hasPseudoToolCall(text: string): boolean {
+  PSEUDO_TOOL_CALL.lastIndex = 0;
+  return PSEUDO_TOOL_CALL.test(text);
+}
+
+/** The text with any prose tool calls removed (see PSEUDO_TOOL_CALL). */
+export function stripPseudoToolCalls(text: string): string {
+  PSEUDO_TOOL_CALL.lastIndex = 0;
+  return text.replace(PSEUDO_TOOL_CALL, '').replace(/[ \t]+$/gm, '').trim();
+}
+
 /** Text that only announces work ("one moment, let me check") and answers nothing. */
 export function looksLikeDeferral(text: string): boolean {
+  // "I'll pull your trends now. One moment.   invoke summarize_pattern with 0
+  // parameters". The model meant to call a tool instead of answering, so what
+  // is left ("I'll suggest a workout for today.") is a lead-in, not an answer —
+  // unless it is a full answer in its own right.
+  if (hasPseudoToolCall(text)) {
+    return stripPseudoToolCalls(text).length <= 320;
+  }
   const t = text.trim();
   if (!t || t.length > 320) return false;
   // Only the LAST sentence decides: "Let me check — BPC-157 is…" is an answer;

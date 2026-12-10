@@ -16,7 +16,31 @@
  * prefill, quick reply) so they cannot drift apart again.
  */
 
-export type TurnOutcome = 'stream' | 'legacy' | 'kept-partial' | 'local';
+export type TurnOutcome = 'stream' | 'legacy' | 'kept-partial' | 'local' | 'cancelled';
+
+/**
+ * One turn's own state. Each turn gets its own — a flag or controller shared
+ * between turns let a second message abort the first one's stream and reset its
+ * "AI answered" flag, so the first turn's fallbacks ran and the on-device bot
+ * answered it while the server's real answer went unseen.
+ */
+export interface AimeeTurn {
+  /** The AI has put something on screen for this turn. */
+  output: boolean;
+  /** Cancelled on purpose (screen left, logout): end quietly, no fallbacks. */
+  cancelled: boolean;
+  controller: AbortController | null;
+}
+
+export function newAimeeTurn(): AimeeTurn {
+  return { output: false, cancelled: false, controller: null };
+}
+
+/** Cancel a turn on purpose: abort its stream, and run nothing in its place. */
+export function cancelAimeeTurn(turn: AimeeTurn): void {
+  turn.cancelled = true;
+  turn.controller?.abort();
+}
 
 export interface TurnDeps<M> {
   /** Backend configured and the user has given AI consent. */
@@ -26,6 +50,8 @@ export interface TurnDeps<M> {
   stream: () => Promise<boolean>;
   /** True once the AI has put anything on screen this turn. */
   aiProducedOutput: () => boolean;
+  /** True when the turn was cancelled on purpose — no backup, no bot. */
+  cancelled?: () => boolean;
   abortStream: () => void;
   /** The non-streaming backup endpoint; null when it could not answer. */
   legacy: () => Promise<M | null>;
@@ -65,11 +91,13 @@ export async function runAimeeTurn<M>(d: TurnDeps<M>): Promise<TurnOutcome> {
   }
   // The AI started a reply: keep it as written, add nothing.
   if (d.aiProducedOutput()) return 'kept-partial';
+  if (d.cancelled?.()) return 'cancelled';
 
   try {
     const m = await capped(d.legacy(), d.legacyCapMs);
     if (m) {
       if (d.aiProducedOutput()) return 'kept-partial';
+      if (d.cancelled?.()) return 'cancelled';
       d.showAiReply(m);
       return 'legacy';
     }
@@ -77,6 +105,7 @@ export async function runAimeeTurn<M>(d: TurnDeps<M>): Promise<TurnOutcome> {
     /* backup failed too */
   }
   if (d.aiProducedOutput()) return 'kept-partial';
+  if (d.cancelled?.()) return 'cancelled';
 
   d.local();
   return 'local';

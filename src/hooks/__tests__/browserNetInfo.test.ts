@@ -1,7 +1,7 @@
 import { browserNetInfo } from '../useNetworkStatus';
 
 function fakeWindow(onLine: boolean) {
-  const handlers: Record<string, Array<() => void>> = {};
+  const handlers: Record<string, (() => void)[]> = {};
   const win = {
     navigator: { onLine },
     addEventListener: (t: string, h: () => void) => { (handlers[t] ??= []).push(h); },
@@ -19,7 +19,7 @@ describe('browserNetInfo (web connectivity, 12-10)', () => {
   });
   it('follows the browser online/offline events and unsubscribes', () => {
     const f = fakeWindow(true);
-    const seen: Array<boolean | null> = [];
+    const seen: (boolean | null)[] = [];
     const unsub = browserNetInfo(f.win as never).addEventListener((s) => seen.push(s.isConnected));
     f.win.navigator.onLine = false; f.fire('offline');
     f.win.navigator.onLine = true; f.fire('online');

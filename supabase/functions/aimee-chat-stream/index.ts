@@ -43,6 +43,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
   buildAimeeSystemPrompt,
   SAFETY_TRAILER,
+  SAFETY_TRAILER_NO_TOOLS,
   type AimeeServerContext,
 } from './_prompt.ts';
 import {
@@ -58,6 +59,7 @@ import {
   decideAfterTextRound,
   DEFERRAL_NUDGE,
   safeClientMessageId,
+  stripPseudoToolCalls,
 } from './_turn.ts';
 import { checkCostCap, denialMessage, recordSpend } from './_cost.ts';
 import { resolveEffectiveTier } from '../_shared/effectiveTier.ts';
@@ -219,8 +221,19 @@ cannot take any action: you cannot log doses, check-ins, meals or workouts,
 cannot change protocols, and cannot navigate the app for them. Never say you
 have done, or will do, any of those things. If they ask for one, explain
 briefly that logging and in-app actions are part of PepTalk+ and Pro, and
-answer the underlying question if you can.`;
+answer the underlying question if you can.
+
+You also have NO lookup tools on this plan: no suggest_workout, summarize_pattern,
+get_user_metrics or any other tool, even where the instructions above mention
+them. Never write a tool call out as text ("invoke ...", "run tool ...") and
+never say you will pull, check or look up their data. Answer in this reply from
+what is already in this conversation and the user context above; if that is not
+enough, say what you can and what they could log to get more.`;
   }
+  // The trailer read last every round. The standard one ends "Call a tool when
+  // one fits" — on a tier offered no tools that instruction is what produced
+  // the written-out tool calls saved as whole answers (see _turn.ts).
+  const trailer = canUseTools ? SAFETY_TRAILER : SAFETY_TRAILER_NO_TOOLS;
 
   // 6b. Per-message rate limit — consume the credit only AFTER auth, tier,
   //     cost-cap, and body validation pass, so a rejected request never
@@ -312,7 +325,7 @@ answer the underlying question if you can.`;
           // trailer and the model's generation point on rounds ≥ 1.
           const messagesForRound = [
             ...convoMessages,
-            { role: 'user' as const, content: SAFETY_TRAILER },
+            { role: 'user' as const, content: trailer },
           ];
           const collected = await streamRound({
             canUseTools,
@@ -459,7 +472,7 @@ answer the underlying question if you can.`;
                 role: 'user' as const,
                 content: closingInstruction(toolsRanThisTurn),
               },
-              { role: 'user' as const, content: SAFETY_TRAILER },
+              { role: 'user' as const, content: trailer },
             ],
             send,
           });
@@ -471,6 +484,16 @@ answer the underlying question if you can.`;
             finalAssistantText = appendRoundText(finalAssistantText, closing.text);
             producedOutput = true;
           }
+        }
+
+        // A tool call the model wrote out as prose ("invoke summarize_pattern
+        // with 0 parameters") is not part of the answer. Take it out of the saved
+        // reply, and tell the client to show the cleaned text (older clients
+        // ignore the event and keep what they streamed).
+        const cleanedText = stripPseudoToolCalls(finalAssistantText);
+        if (cleanedText !== finalAssistantText.trim()) {
+          finalAssistantText = cleanedText;
+          send({ type: 'text_replace', text: cleanedText });
         }
 
         // P3.5: a turn that yielded no text and no tool calls is a dead

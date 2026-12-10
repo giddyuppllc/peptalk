@@ -95,7 +95,7 @@ describe('chat screen wiring (source check)', () => {
 
   it('sends the wrapped caption, not the caption, for an observation tap', () => {
     expect(src).toMatch(/const modelText = isObservation \? wrapObservation\(prefillMessage\) : prefillMessage;/);
-    expect(src).toMatch(/stream: \(\) => streamAimeeResponse\(modelText, context\)/);
+    expect(src).toMatch(/stream: \(\) => streamAimeeResponse\(modelText, context, turn\)/);
     expect(src).toMatch(/return generateAIResponse\(modelText, context\);/);
     expect(src).not.toMatch(/streamAimeeResponse\(prefillMessage, context\)/);
   });
