@@ -148,10 +148,13 @@ describe('dosing follows the main chat\'s policy (supabase/functions/_shared/rxP
 describe('fallback replies are not fed to the model as its own words', () => {
   const llm = fs.readFileSync(path.join(__dirname, '..', 'llmService.ts'), 'utf8');
 
-  it('every history builder drops source: local', () => {
-    const builders = llm.match(/conversationHistory[^\n]*slice\(-10\)/g) ?? [];
-    expect(builders.length).toBe(2);
-    for (const b of builders) expect(b).toContain("m.source !== 'local'");
+  it('every history builder goes through buildModelHistory, which drops source: local', () => {
+    // Both builders (stream + legacy) use the shared helper; its filtering is
+    // tested in lib/__tests__/aimeeHistory.test.ts.
+    expect(llm.match(/buildModelHistory\(context\.conversationHistory\)/g) ?? []).toHaveLength(2);
+    expect(llm).not.toMatch(/conversationHistory[^\n]*slice\(-10\)/);
+    const helper = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'aimeeHistory.ts'), 'utf8');
+    expect(helper).toContain("m.source === 'local'");
   });
 
   it('every fallback reply is marked local', () => {

@@ -52,6 +52,13 @@ import {
   type GrokUsage,
 } from './_grok.ts';
 import { AIMEE_TOOLS, executeTool } from './_tools.ts';
+import {
+  appendRoundText,
+  closingInstruction,
+  decideAfterTextRound,
+  DEFERRAL_NUDGE,
+  safeClientMessageId,
+} from './_turn.ts';
 import { checkCostCap, denialMessage, recordSpend } from './_cost.ts';
 import { resolveEffectiveTier } from '../_shared/effectiveTier.ts';
 import { reportError } from '../_shared/sentry.ts';
@@ -177,6 +184,10 @@ Deno.serve(async (req) => {
   // written to chat_messages twice per turn. P1 from Wave 76.11 audit.
   const rawConvId = typeof body.conversationId === 'string' ? body.conversationId : null;
   const conversationId = rawConvId && /^[\w-]{1,64}$/.test(rawConvId) ? rawConvId : null;
+  // The id of the reply bubble on the client. Saving the reply under the same
+  // id lets the history restore merge it with the local copy instead of
+  // showing it twice.
+  const assistantMessageId = safeClientMessageId(body.assistantMessageId);
 
   if (messages.length === 0) return jsonError(400, 'messages required');
   if (messages.length > MAX_MESSAGES) {
@@ -289,6 +300,7 @@ answer the underlying question if you can.`;
         // production chat_messages, 2026-11-02). answerPending forces one
         // last round that must answer from what the tools returned.
         let answerPending = false;
+        let toolsRanThisTurn = false;
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           // Re-append the SAFETY_TRAILER at the BOTTOM of the message
@@ -307,24 +319,41 @@ answer the underlying question if you can.`;
             system: systemPrompt,
             messages: messagesForRound,
             send,
+            // Rounds after the first continue the same bubble on the client.
+            leadIn: finalAssistantText ? '\n\n' : '',
           });
 
           totalUsage = {
             input_tokens: totalUsage.input_tokens + collected.usage.input_tokens,
             output_tokens: totalUsage.output_tokens + collected.usage.output_tokens,
           };
-          if (collected.text) finalAssistantText = collected.text;
+          // Every round's text is on the user's screen (the client appends all
+          // deltas), so the saved reply is all of it — not just the last round.
+          finalAssistantText = appendRoundText(finalAssistantText, collected.text);
           // First real text or tool call = a successful generation; the
           // message credit is now earned and won't be refunded.
           if (collected.text || collected.toolCalls.length > 0) producedOutput = true;
 
           if (collected.toolCalls.length === 0) {
-            // A round after tool results that says nothing leaves them unanswered.
-            if (round > 0 && !collected.text.trim()) answerPending = true;
-            else answerPending = false;
+            // A round with no tool call must have ANSWERED. Empty text (a dead
+            // generation, or silence after tool results) and an announcement
+            // with no lookup ("One moment while I check the data.") are not
+            // answers — see _turn.ts.
+            const decision = decideAfterTextRound(
+              collected.text,
+              MAX_TOOL_ROUNDS - 1 - round,
+              canUseTools,
+            );
+            if (decision === 'retry_with_tools') {
+              convoMessages.push({ role: 'assistant', content: collected.text });
+              convoMessages.push({ role: 'user', content: DEFERRAL_NUDGE });
+              continue;
+            }
+            answerPending = decision === 'close';
             break;
           }
           answerPending = true;
+          toolsRanThisTurn = true;
 
           // Append the assistant's tool_calls turn verbatim (OpenAI shape).
           convoMessages.push({
@@ -417,10 +446,10 @@ answer the underlying question if you can.`;
           }
         }
 
-        if (answerPending && canUseTools) {
-          // Separate the preamble the user already saw from the answer.
-          if (finalAssistantText) send({ type: 'text_delta', text: '\n\n' });
+        if (answerPending) {
           const closing = await streamRound({
+            // Separate the preamble the user already saw from the answer.
+            leadIn: finalAssistantText ? '\n\n' : '',
             canUseTools,
             toolChoice: 'none',
             system: systemPrompt,
@@ -428,8 +457,7 @@ answer the underlying question if you can.`;
               ...convoMessages,
               {
                 role: 'user' as const,
-                content:
-                  'Answer my question now using the tool results above. Do not call any more tools.',
+                content: closingInstruction(toolsRanThisTurn),
               },
               { role: 'user' as const, content: SAFETY_TRAILER },
             ],
@@ -440,9 +468,7 @@ answer the underlying question if you can.`;
             output_tokens: totalUsage.output_tokens + closing.usage.output_tokens,
           };
           if (closing.text.trim()) {
-            finalAssistantText = finalAssistantText
-              ? `${finalAssistantText}\n\n${closing.text}`
-              : closing.text;
+            finalAssistantText = appendRoundText(finalAssistantText, closing.text);
             producedOutput = true;
           }
         }
@@ -491,24 +517,24 @@ answer the underlying question if you can.`;
                 ].join(', ')}]`
               : '';
           if (assistantContent) {
-            const { error: insertErr } = await supabase
+            // Only the reply. The user's message is already saved by the app
+            // under its own id (useChatStore.addMessage → syncRecord); saving
+            // it here too wrote every typed message twice, ~5 s apart.
+            const row = {
+              user_id: user.id,
+              chat_id: conversationId,
+              role: 'assistant',
+              content: assistantContent,
+            };
+            let { error: insertErr } = await supabase
               .from('chat_messages')
-              .insert([
-                {
-                  id: cryptoRandomId(),
-                  user_id: user.id,
-                  chat_id: conversationId,
-                  role: 'user',
-                  content: userMessageContent,
-                },
-                {
-                  id: cryptoRandomId(),
-                  user_id: user.id,
-                  chat_id: conversationId,
-                  role: 'assistant',
-                  content: assistantContent,
-                },
-              ]);
+              .insert({ id: assistantMessageId ?? cryptoRandomId(), ...row });
+            if (insertErr && assistantMessageId) {
+              // Id taken (a retry of the same bubble) — keep the reply anyway.
+              ({ error: insertErr } = await supabase
+                .from('chat_messages')
+                .insert({ id: cryptoRandomId(), ...row }));
+            }
             if (insertErr) {
               console.warn('[aimee-chat-stream] chat_messages insert failed:', insertErr);
             }
@@ -567,7 +593,10 @@ async function streamRound(args: {
   canUseTools: boolean;
   /** 'none' = answer from what is already in the conversation, no new calls. */
   toolChoice?: 'auto' | 'none';
+  /** Sent once, just before this round's first text (a paragraph break). */
+  leadIn?: string;
 }): Promise<StreamRoundResult> {
+  let leadInSent = !args.leadIn;
   // Accumulate tool calls by index (OpenAI streams args as deltas).
   const toolBuf: Map<number, { id: string; name: string; jsonStr: string; started: boolean }> = new Map();
   let fullText = '';
@@ -587,6 +616,10 @@ async function streamRound(args: {
     switch (ev.type) {
       case 'text_delta':
         if (ev.text) {
+          if (!leadInSent) {
+            leadInSent = true;
+            args.send({ type: 'text_delta', text: args.leadIn });
+          }
           fullText += ev.text;
           args.send({ type: 'text_delta', text: ev.text });
         }
@@ -748,15 +781,15 @@ function sanitizeContext(
     tier,
     hasConsent: clientContext?.hasConsent === true,
     simpleMode: clientContext?.simpleMode === true,
-    activeProtocolSummary: s(clientContext?.activeProtocolSummary, 500),
-    recentDosesSummary: s(clientContext?.recentDosesSummary, 500),
-    healthAlertsSummary: s(clientContext?.healthAlertsSummary, 500),
-    healthProfileSummary: s(clientContext?.healthProfileSummary, 500),
-    biometricsSummary: s(clientContext?.biometricsSummary, 300),
-    labResultsSummary: s(clientContext?.labResultsSummary, 800),
-    workoutSummary: s(clientContext?.workoutSummary, 400),
-    nutritionSummary: s(clientContext?.nutritionSummary, 400),
-    bodyTrendSummary: s(clientContext?.bodyTrendSummary, 200),
+    activeProtocolSummary: s(clientContext?.activeProtocolSummary, 1000),
+    recentDosesSummary: s(clientContext?.recentDosesSummary, 1000),
+    healthAlertsSummary: s(clientContext?.healthAlertsSummary, 800),
+    healthProfileSummary: s(clientContext?.healthProfileSummary, 1000),
+    biometricsSummary: s(clientContext?.biometricsSummary, 600),
+    labResultsSummary: s(clientContext?.labResultsSummary, 1600),
+    workoutSummary: s(clientContext?.workoutSummary, 800),
+    nutritionSummary: s(clientContext?.nutritionSummary, 800),
+    bodyTrendSummary: s(clientContext?.bodyTrendSummary, 400),
     selfStatedGoal: s(clientContext?.selfStatedGoal, 400),
     workoutDaysPerWeek: n(clientContext?.workoutDaysPerWeek),
     currentRoute: s(clientContext?.currentRoute, 100),

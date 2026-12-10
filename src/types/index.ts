@@ -312,8 +312,10 @@ export interface ChatMessage {
    * 'local' = written by the on-device fallback bot, not the model. Kept out
    * of the history sent to the model, which would otherwise read the fallback's
    * canned text as its own earlier words.
+   * 'observation' = a card caption the user tapped (not typed). Sent to the
+   * model wrapped as context (lib/aimeeHistory) and never saved to the cloud.
    */
-  source?: 'local';
+  source?: 'local' | 'observation';
   relatedPeptideIds?: string[];
   quickReplies?: string[];
   /** Tappable action buttons for navigation from bot responses */

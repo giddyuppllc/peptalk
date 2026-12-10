@@ -20,6 +20,7 @@
 // inside getClient() makes the import unreachable in prod and
 // drops the SDK from the release bundle entirely.
 import { Platform } from 'react-native';
+import { buildModelHistory } from '../lib/aimeeHistory';
 import { fetchWithTimeout } from '../lib/withTimeout';
 import { ChatMessage, EnhancedBotContext } from '../types';
 import { ensureAiConsent } from '../utils/ensureAiConsent';
@@ -692,13 +693,12 @@ export async function generateAIResponse(
   // App Review 5.1.2: explicit consent before sending chat text to xAI (Aimee).
   if (!(await ensureAiConsent())) return null;
 
-  // Build conversation messages (last 10 for context)
+  // Build conversation messages
   // The on-device bot's replies are not the model's words; sending them as
   // 'assistant' turns taught the model to repeat canned (and dosing) text.
-  const conversationMessages = context.conversationHistory.filter((m) => m.source !== 'local').slice(-10).map((msg) => ({
-    role: msg.role === 'bot' ? 'assistant' as const : 'user' as const,
-    content: msg.content,
-  }));
+  // See lib/aimeeHistory: the last 20 real turns within a character budget,
+  // tapped captions sent as context, the on-device bot's replies left out.
+  const conversationMessages = buildModelHistory(context.conversationHistory);
   conversationMessages.push({ role: 'user' as const, content: userMessage });
 
   // The full system prompt is now built SERVER-SIDE in the aimee-chat edge
@@ -1069,7 +1069,12 @@ export interface AimeeStreamEvent {
 export async function* generateAIResponseStream(
   userMessage: string,
   context: EnhancedBotContext,
-  options?: { conversationId?: string; signal?: AbortSignal },
+  options?: {
+    conversationId?: string;
+    /** The reply bubble's id — the server saves the reply under it. */
+    assistantMessageId?: string;
+    signal?: AbortSignal;
+  },
 ): AsyncGenerator<AimeeStreamEvent, void, unknown> {
   if (!SUPABASE_URL) {
     yield { type: 'error', message: 'No backend configured' };
@@ -1107,10 +1112,7 @@ export async function* generateAIResponseStream(
   const serverContext = buildServerContext(context);
   // The on-device bot's replies are not the model's words; sending them as
   // 'assistant' turns taught the model to repeat canned (and dosing) text.
-  const conversationMessages = context.conversationHistory.filter((m) => m.source !== 'local').slice(-10).map((msg) => ({
-    role: msg.role === 'bot' ? ('assistant' as const) : ('user' as const),
-    content: msg.content,
-  }));
+  const conversationMessages = buildModelHistory(context.conversationHistory);
   conversationMessages.push({ role: 'user' as const, content: userMessage });
 
   let res: Response;
@@ -1133,6 +1135,7 @@ export async function* generateAIResponseStream(
         // water land on their day, not server UTC (e.g. evening in the US).
         context: { ...serverContext, localDate: localToday() },
         conversationId: options?.conversationId ?? null,
+        assistantMessageId: options?.assistantMessageId ?? null,
       }),
       // Honor caller-supplied abort signal so the chat screen can
       // cancel an in-flight stream when the user navigates away.

@@ -41,6 +41,7 @@ import { confirmDoseGuards } from '../../src/utils/doseGuardPrompt';
 import { PEPTIDES , getPeptideById } from '../../src/data/peptides';
 import { generateLocalBotResponse } from '../../src/services/peptalkBot';
 import { runAimeeTurn } from '../../src/lib/aimeeTurn';
+import { MAX_HISTORY_TURNS, wrapObservation } from '../../src/lib/aimeeHistory';
 import {
   generateAIResponse,
   generateAIResponseStream,
@@ -297,7 +298,9 @@ export default function PepTalkScreen() {
       savedStackNames: (savedStacks ?? [])
         .filter((s) => !s.isCurated)
         .map((s) => s.name),
-      conversationHistory: (messages ?? []).slice(-10),
+      // buildModelHistory (lib/aimeeHistory) picks the turns that fit; give it
+      // enough to skip empty bubbles and on-device replies and still fill up.
+      conversationHistory: (messages ?? []).slice(-MAX_HISTORY_TURNS * 2),
       recentDoses: (doses ?? []).filter((d) => d.date >= cutoff),
       activeProtocols: activeProtos,
       recentEffects: [],
@@ -542,6 +545,11 @@ export default function PepTalkScreen() {
       try {
         for await (const ev of generateAIResponseStream(text, context, {
           signal: controller.signal,
+          // The server saves the reply under this chat and this bubble's id, so
+          // a history restore merges it instead of dropping (no chat id) or
+          // duplicating it.
+          conversationId: useChatStore.getState().activeChatId ?? undefined,
+          assistantMessageId: placeholderId,
         })) {
           sawAnyEvent = true;
           if (
@@ -766,11 +774,17 @@ export default function PepTalkScreen() {
     if (prefillMessage && lastHandledPrefill.current !== prefillMessage) {
       lastHandledPrefill.current = prefillMessage;
       messageHandled.current = true;
+      // A tapped card caption ("118 doses across 3 peptides.") is not a
+      // question the user typed: it shows as their bubble, but the model gets
+      // it wrapped as context, and it is never saved as a typed chat row.
+      const isObservation = prefillSrc === 'obs';
+      const modelText = isObservation ? wrapObservation(prefillMessage) : prefillMessage;
       const userMsg: ChatMessage = {
         id: msgId('user'),
         role: 'user',
         content: prefillMessage,
         timestamp: new Date().toISOString(),
+        ...(isObservation ? { source: 'observation' as const } : {}),
       };
       addMessage(userMsg);
       setTyping(true);
@@ -779,12 +793,12 @@ export default function PepTalkScreen() {
       void runAimeeTurn({
         aiAllowed: useAI,
         online: isDeviceOnline,
-        stream: () => streamAimeeResponse(prefillMessage, context),
+        stream: () => streamAimeeResponse(modelText, context),
         aiProducedOutput: () => aiTurnOutputRef.current,
         abortStream: () => streamAbortRef.current?.abort(),
         legacy: () => {
           setTyping(true);
-          return generateAIResponse(prefillMessage, context);
+          return generateAIResponse(modelText, context);
         },
         showAiReply: (m) => {
           handleBotResponse(m);

@@ -198,22 +198,22 @@ Deno.serve(async (req) => {
       hasConsent: clientContext?.hasConsent === true,
       simpleMode: clientContext?.simpleMode === true,
       activeProtocolSummary: typeof clientContext?.activeProtocolSummary === 'string'
-        ? clientContext.activeProtocolSummary.slice(0, 500)
+        ? clientContext.activeProtocolSummary.slice(0, 1000)
         : undefined,
       recentDosesSummary: typeof clientContext?.recentDosesSummary === 'string'
-        ? clientContext.recentDosesSummary.slice(0, 500)
+        ? clientContext.recentDosesSummary.slice(0, 1000)
         : undefined,
       healthAlertsSummary: typeof clientContext?.healthAlertsSummary === 'string'
-        ? clientContext.healthAlertsSummary.slice(0, 500)
+        ? clientContext.healthAlertsSummary.slice(0, 800)
         : undefined,
       healthProfileSummary: typeof clientContext?.healthProfileSummary === 'string'
-        ? clientContext.healthProfileSummary.slice(0, 500)
+        ? clientContext.healthProfileSummary.slice(0, 1000)
         : undefined,
       biometricsSummary: typeof clientContext?.biometricsSummary === 'string'
-        ? clientContext.biometricsSummary.slice(0, 300)
+        ? clientContext.biometricsSummary.slice(0, 600)
         : undefined,
       labResultsSummary: typeof clientContext?.labResultsSummary === 'string'
-        ? clientContext.labResultsSummary.slice(0, 800)
+        ? clientContext.labResultsSummary.slice(0, 1600)
         : undefined,
       // Nutrition / fitness / body-comp / goal context. Previously these
       // were declared on AimeeServerContext and rendered by the prompt
@@ -223,16 +223,16 @@ Deno.serve(async (req) => {
       // peptide stacks. (Jamie, build 59.) Whitelisting them lets the
       // USER CONTEXT block actually populate for nutrition/fitness answers.
       workoutSummary: typeof clientContext?.workoutSummary === 'string'
-        ? clientContext.workoutSummary.slice(0, 300)
+        ? clientContext.workoutSummary.slice(0, 800)
         : undefined,
       nutritionSummary: typeof clientContext?.nutritionSummary === 'string'
-        ? clientContext.nutritionSummary.slice(0, 300)
+        ? clientContext.nutritionSummary.slice(0, 800)
         : undefined,
       bodyTrendSummary: typeof clientContext?.bodyTrendSummary === 'string'
-        ? clientContext.bodyTrendSummary.slice(0, 200)
+        ? clientContext.bodyTrendSummary.slice(0, 400)
         : undefined,
       selfStatedGoal: typeof clientContext?.selfStatedGoal === 'string'
-        ? clientContext.selfStatedGoal.slice(0, 200)
+        ? clientContext.selfStatedGoal.slice(0, 400)
         : undefined,
       workoutDaysPerWeek: typeof clientContext?.workoutDaysPerWeek === 'number'
         ? clientContext.workoutDaysPerWeek
@@ -290,11 +290,11 @@ Deno.serve(async (req) => {
     const completion = await openaiResponse.json();
     const content = completion.choices?.[0]?.message?.content ?? '';
 
-    // 6. Save messages to chat history
-    await supabase.from('chat_messages').insert([
-      { user_id: user.id, role: 'user', content: messages[messages.length - 1].content },
-      { user_id: user.id, role: 'assistant', content },
-    ]);
+    // 6. Chat history is saved by the app (useChatStore.addMessage), which
+    // writes both the user's message and this reply under their own ids.
+    // The insert that used to be here had no `id` — chat_messages.id is a
+    // TEXT primary key with no default — so it never succeeded; when it had,
+    // it duplicated the user's message.
 
     // 7. Return response
     return new Response(JSON.stringify({ content }), {
