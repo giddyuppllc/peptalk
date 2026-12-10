@@ -18,21 +18,24 @@ import { supabase } from './supabase';
 /**
  * RECURRING path: start a Square auto-renew subscription with a tokenized card
  * (the card token comes from the Web Payments SDK in SquareCardForm.web.tsx).
- * The edge function creates the Square Customer + card-on-file + Subscription and
- * grants the tier; square-webhook keeps it renewed. Returns the tier on success.
+ * The edge function creates the Square Customer + card-on-file + Subscription.
+ * Access starts only once the first payment clears (or for a genuine first
+ * trial); `pending: true` means the payment is still processing.
  */
 export async function subscribeWithCardToken(opts: {
   productId: string;
   cardToken: string;
-}): Promise<{ tier: string }> {
+}): Promise<{ tier: string; pending: boolean }> {
   if (Platform.OS !== 'web') throw new Error('Square subscribe is web-only; native uses IAP.');
   const { data, error } = await supabase.functions.invoke('square-subscribe', {
     body: { productId: opts.productId, cardToken: opts.cardToken },
   });
   if (error) throw new Error(error.message ?? 'Subscription could not be started.');
-  const res = data as { ok?: boolean; tier?: string; error?: string } | null;
+  const res = data as { ok?: boolean; tier?: string; pending?: boolean; error?: string } | null;
   if (!res?.ok) throw new Error(res?.error ?? 'Subscription failed.');
-  return { tier: res.tier ?? '' };
+  // pending = the subscription exists but its first payment has not cleared
+  // yet. Access starts when it does (square-webhook), never before.
+  return { tier: res.tier ?? '', pending: res.pending === true };
 }
 
 /**

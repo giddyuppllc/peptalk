@@ -28,7 +28,8 @@ type Props = {
   planName: string;
   priceLabel: string;
   onClose: () => void;
-  onSuccess: (tier: string) => void;
+  /** pending = the payment is still processing; access has NOT started. */
+  onSuccess: (tier: string, pending: boolean) => void;
 };
 
 function loadSdk(): Promise<any> {
@@ -93,9 +94,19 @@ export function SquareCardForm({ productId, planName, priceLabel, onClose, onSuc
       if (result.status !== 'OK' || !result.token) {
         throw new Error(result?.errors?.[0]?.message ?? 'Card was declined or incomplete.');
       }
-      const { tier } = await subscribeWithCardToken({ productId, cardToken: result.token });
+      const { tier, pending } = await subscribeWithCardToken({ productId, cardToken: result.token });
       await useSubscriptionStore.getState().syncFromServer();
-      onSuccess(tier);
+      // Access starts only when the payment clears. When it had not cleared
+      // by the time the server answered, give it a short while longer before
+      // telling the buyer it is still processing -- never claim "active"
+      // before the store actually reflects a paid tier.
+      let stillPending = pending;
+      for (let i = 0; stillPending && i < 5; i++) {
+        await new Promise((r) => setTimeout(r, 3000));
+        await useSubscriptionStore.getState().syncFromServer();
+        stillPending = useSubscriptionStore.getState().tier === 'free';
+      }
+      onSuccess(tier, stillPending);
     } catch (e: any) {
       setError(toUserMessage(e, 'Subscription could not be completed.'));
     } finally {

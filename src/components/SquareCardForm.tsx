@@ -8,7 +8,7 @@ export function SquareCardForm(_props: {
   planName: string;
   priceLabel: string;
   onClose: () => void;
-  onSuccess: (tier: string) => void;
+  onSuccess: (tier: string, pending: boolean) => void;
 }): null {
   return null;
 }

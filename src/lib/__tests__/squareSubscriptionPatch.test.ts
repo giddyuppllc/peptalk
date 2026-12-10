@@ -26,31 +26,40 @@ describe('squareDateEndMs', () => {
 describe('squareSubscriptionPatch', () => {
   const justBought = { nowMs: at('2026-09-09T02:55:00Z'), existingExpiresAt: '2026-10-10T02:43:54Z' };
 
-  it('PENDING right after purchase keeps access (the Sept 9 lock-out)', () => {
-    expect(squareSubscriptionPatch({ status: 'PENDING', chargedThroughDate: null, timezone: NY, ...justBought }))
-      .toEqual({ is_active: true });
+  it('PENDING right after purchase does not revoke (the Sept 9 lock-out)', () => {
+    const p = squareSubscriptionPatch({ status: 'PENDING', chargedThroughDate: null, timezone: NY, ...justBought, paymentState: 'paid' });
+    expect(p.is_active).toBeUndefined();
   });
 
-  it('ACTIVE keeps access and never shortens a period already extended', () => {
-    const p = squareSubscriptionPatch({ status: 'ACTIVE', chargedThroughDate: '2026-10-08', timezone: NY, ...justBought });
-    expect(p.is_active).toBe(true);
-    expect(p.expires_at).toBe('2026-10-10T02:43:54.000Z'); // the later of the two
+  it('ACTIVE never shortens a period already extended', () => {
+    const p = squareSubscriptionPatch({ status: 'ACTIVE', chargedThroughDate: '2026-10-08', timezone: NY, ...justBought, paymentState: 'paid' });
+    expect(p).toEqual({ expires_at: '2026-10-10T02:43:54.000Z' }); // the later of the two
   });
 
-  it('an out-of-order older event cannot revoke an active subscription', () => {
-    const order = ['ACTIVE', 'PENDING'].map((status) =>
-      squareSubscriptionPatch({ status, chargedThroughDate: '2026-10-08', timezone: NY, ...justBought }).is_active,
-    );
-    expect(order).toEqual([true, true]);
+  it('ACTIVE/PENDING never GRANT -- access comes only from a paid invoice (Edward 2026-12-10)', () => {
+    for (const status of ['ACTIVE', 'PENDING']) {
+      for (const paymentState of [null, 'paid', 'trial', 'pending', 'failed', 'refunded']) {
+        const p = squareSubscriptionPatch({ status, chargedThroughDate: '2026-11-08', timezone: NY, nowMs: at('2026-10-09T00:00:00Z'), paymentState });
+        expect(p.is_active).toBeUndefined();
+      }
+    }
   });
 
-  it('CANCELED keeps access through the paid-through date in New York time', () => {
+  it('ACTIVE does not move expiry for an unpaid, failed or refunded row', () => {
+    for (const paymentState of ['pending', 'failed', 'refunded']) {
+      expect(
+        squareSubscriptionPatch({ status: 'ACTIVE', chargedThroughDate: '2026-11-08', timezone: NY, nowMs: at('2026-10-09T00:00:00Z'), paymentState }),
+      ).toEqual({});
+    }
+  });
+
+  it('CANCELED keeps existing access through the paid-through date (New York time), never turns it on', () => {
     // Event at 02:43Z on Oct 9 = 22:43 Oct 8 in New York: still inside the paid day.
     const p = squareSubscriptionPatch({
       status: 'CANCELED', chargedThroughDate: '2026-10-08', timezone: NY,
       nowMs: at('2026-10-09T02:43:55Z'), existingExpiresAt: '2026-10-08T23:59:59Z',
     });
-    expect(p).toEqual({ is_active: true, expires_at: '2026-10-09T03:59:59.000Z' });
+    expect(p).toEqual({ expires_at: '2026-10-09T03:59:59.000Z' });
   });
 
   it('CANCELED after the paid-through date ends access', () => {

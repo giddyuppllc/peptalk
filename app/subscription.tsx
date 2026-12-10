@@ -415,7 +415,7 @@ function TierCard({
         planName={info.name}
         priceLabel={`${displayPrice}${plan?.period ?? ''}`}
         onClose={() => setShowSquare(false)}
-        onSuccess={(purchasedTier) => {
+        onSuccess={(purchasedTier, pending) => {
           // A completed payment used to only close the card modal. The buyer
           // was left sitting on the paywall with no acknowledgement, no
           // receipt on screen, and no way to tell whether the charge had gone
@@ -426,6 +426,16 @@ function TierCard({
           // paid the moment we land.
           setShowSquare(false);
           const label = purchasedTier === 'pro' ? 'Pro' : 'Plus';
+          if (pending) {
+            // Access starts only once the payment clears (square-webhook).
+            // Say exactly that -- never "active" before it is.
+            Alert.alert(
+              'Payment processing',
+              `Your payment for PepTalk ${label} is processing. Your subscription starts as soon as it clears, usually within a few minutes.`,
+              [{ text: 'OK' }],
+            );
+            return;
+          }
           // Web goes through square-subscribe and syncFromServer, not
           // validatePurchase, so it needs its own notification call.
           void import('../src/services/notificationService')

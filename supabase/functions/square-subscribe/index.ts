@@ -7,8 +7,10 @@
  *      (so square-webhook can map renewals/cancels back to the user)
  *   3. save the card on file from the Web Payments SDK token (cardToken)
  *   4. create a Subscription on the plan variation for the tier
- *   5. grant the tier immediately (subscriptions row); square-webhook keeps it
- *      renewed (invoice.payment_made) and revokes on cancel (subscription.updated)
+ *   5. grant access ONLY when the first invoice is PAID, or immediately for a
+ *      genuine first trial (one per card fingerprint); otherwise the row is
+ *      written 'pending' and square-webhook grants on invoice.payment_made,
+ *      and revokes on failed charge / refund / cancel
  *
  * Native IAP is unaffected. Secrets: SQUARE_ACCESS_TOKEN, SQUARE_ENV,
  * SQUARE_LOCATION_ID, SQUARE_PLAN_PLUS_MONTHLY, SQUARE_PLAN_PRO_MONTHLY,
@@ -17,7 +19,8 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SQUARE_PLANS } from '../_shared/square.ts';
 import { reportError } from '../_shared/sentry.ts';
-import { sendEmail, wrap } from '../_shared/email.ts';
+import { sendSubscriptionActiveEmail } from '../_shared/subscriptionEmail.ts';
+import { invoiceIsPaid, trialEligible, trialEndsAt } from '../_shared/squarePayments.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SUPABASE_ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
@@ -67,6 +70,39 @@ async function sq(pathname: string, method: string, body?: unknown) {
   return { ok: res.ok, data };
 }
 
+/**
+ * Has the subscription's first invoice been PAID yet? Square charges a card
+ * on file asynchronously -- usually within seconds -- so poll briefly
+ * (~8s total). false = not yet; square-webhook finishes the job.
+ */
+async function firstInvoicePaid(
+  subscriptionId: string | undefined,
+  customerId: string | undefined,
+): Promise<boolean> {
+  if (!subscriptionId) return false;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 2000));
+    // invoice_ids on the subscription when Square provides it; otherwise the
+    // customer's invoices filtered to this subscription.
+    const s = await sq(`/v2/subscriptions/${subscriptionId}`, 'GET');
+    let invoices: unknown[] = [];
+    const invoiceId = s.data?.subscription?.invoice_ids?.[0];
+    if (invoiceId) {
+      const inv = await sq(`/v2/invoices/${invoiceId}`, 'GET');
+      if (inv.ok && inv.data?.invoice) invoices = [inv.data.invoice];
+    } else if (customerId) {
+      const found = await sq('/v2/invoices/search', 'POST', {
+        query: { filter: { location_ids: [SQUARE_LOCATION_ID], customer_ids: [customerId] } },
+        limit: 10,
+      });
+      invoices = ((found.data?.invoices ?? []) as { subscription_id?: string }[])
+        .filter((i) => i.subscription_id === subscriptionId);
+    }
+    if (invoices.some((i) => invoiceIsPaid(i))) return true;
+  }
+  return false;
+}
+
 Deno.serve(async (req) => {
   // Answer the preflight before anything else, including auth — a browser
   // sends OPTIONS with no Authorization header by design.
@@ -99,6 +135,35 @@ Deno.serve(async (req) => {
 
     const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
+    // Guard against double-charging: refuse if the user already has an active
+    // web subscription, or one whose first payment is still PROCESSING (they
+    // would otherwise get a second Square subscription + charge).
+    //
+    // .limit(1) rather than .maybeSingle(): with TWO matching rows
+    // maybeSingle() errors with data=null, which read as "no subscription"
+    // and charged again. A failed read refuses instead of guessing.
+    const nowIsoCheck = new Date().toISOString();
+    const { data: existing, error: existingErr } = await admin
+      .from('subscriptions')
+      .select('tier, payment_state')
+      .eq('user_id', user.id)
+      .eq('platform', 'web')
+      .or(`payment_state.eq.pending,and(is_active.eq.true,expires_at.gt.${nowIsoCheck})`)
+      .limit(1);
+    if (existingErr) {
+      console.error('[square-subscribe] existing-subscription check failed', existingErr);
+      return json({ error: 'Subscription error' }, 503);
+    }
+    if (existing && existing.length > 0) {
+      if ((existing[0] as { payment_state?: string | null }).payment_state === 'pending') {
+        return json(
+          { error: 'Your last payment is still processing. Check back in a few minutes.', pending: true },
+          409,
+        );
+      }
+      return json({ error: 'You already have an active subscription. Manage it from your account.' }, 409);
+    }
+
     // ── Launch promotion: 2 weeks free, then the normal monthly price ──────
     //
     // A SEPARATE Square plan variation carries the trial phase, rather than a
@@ -114,41 +179,15 @@ Deno.serve(async (req) => {
     const promoWindowOpen = Number.isFinite(trialUntil) && Date.now() < trialUntil;
     const trialVariationId = Deno.env.get(`${plan.planEnv}_TRIAL`) ?? '';
 
-    // Only ever a FIRST subscription. Without this, cancelling and
-    // re-subscribing would hand out another free fortnight every time.
-    let eligibleForTrial = false;
+    // Only ever a FIRST subscription on the account. A failed read is NOT "no
+    // prior subscription" (count is null then).
+    let priorSubscriptionCount: number | null = null;
     if (promoWindowOpen && trialVariationId) {
       const { count, error: countErr } = await admin
         .from('subscriptions')
         .select('id', { count: 'exact', head: true })
         .eq('user_id', user.id);
-      // A failed read is NOT "no prior subscription": count is null then, and
-      // `(count ?? 0) === 0` handed out a free fortnight on every DB hiccup.
-      eligibleForTrial = !countErr && count === 0;
-    }
-    const planVariationId = eligibleForTrial ? trialVariationId : standardVariationId;
-
-    // Guard against double-charging: refuse if the user already has an active web
-    // subscription (they'd otherwise get a second Square subscription + charge).
-    //
-    // .limit(1) rather than .maybeSingle(): with TWO active web rows (one per
-    // product) maybeSingle() returns an error and data=null, which read as
-    // "no subscription" and charged a third time. A failed read refuses
-    // instead of guessing -- charging twice is the worse outcome.
-    const { data: existing, error: existingErr } = await admin
-      .from('subscriptions')
-      .select('tier')
-      .eq('user_id', user.id)
-      .eq('platform', 'web')
-      .eq('is_active', true)
-      .gt('expires_at', new Date().toISOString())
-      .limit(1);
-    if (existingErr) {
-      console.error('[square-subscribe] existing-subscription check failed', existingErr);
-      return json({ error: 'Subscription error' }, 503);
-    }
-    if (existing && existing.length > 0) {
-      return json({ error: 'You already have an active subscription. Manage it from your account.' }, 409);
+      priorSubscriptionCount = countErr ? null : count ?? null;
     }
 
     // 1) Find or create the Square Customer (reference_id = PepTalk user id).
@@ -182,8 +221,35 @@ Deno.serve(async (req) => {
       return json({ error: 'Card could not be saved' }, 402);
     }
     const cardId = card.data?.card?.id;
+    // Square's fingerprint identifies the card NUMBER across customers in this
+    // application -- the key for "one free trial per card" (Edward 2026-12-10).
+    const fingerprint: string | null = card.data?.card?.fingerprint ?? null;
 
-    // 3) Create the recurring subscription.
+    // 3) Trial decision: one free trial per CARD, on any account. The claim is
+    //    an INSERT on the fingerprint primary key, so two accounts racing with
+    //    the same card cannot both win. A used card still subscribes -- it
+    //    just pays from day one.
+    let eligibleForTrial = false;
+    if (
+      trialEligible({
+        promoWindowOpen,
+        hasTrialVariation: !!trialVariationId,
+        priorSubscriptionCount,
+        fingerprint,
+        fingerprintAlreadyUsed: false,
+      })
+    ) {
+      const { error: claimErr } = await admin
+        .from('square_trial_cards')
+        .insert({ fingerprint, user_id: user.id });
+      eligibleForTrial = !claimErr; // 23505 = card already had a trial; any other error fails closed
+      if (claimErr && (claimErr as { code?: string }).code !== '23505') {
+        console.error('[square-subscribe] trial claim failed; no trial', claimErr);
+      }
+    }
+    const planVariationId = eligibleForTrial ? trialVariationId : standardVariationId;
+
+    // 4) Create the recurring subscription.
     const sub = await sq('/v2/subscriptions', 'POST', {
       idempotency_key: crypto.randomUUID(),
       location_id: SQUARE_LOCATION_ID,
@@ -194,13 +260,42 @@ Deno.serve(async (req) => {
     });
     if (!sub.ok) {
       console.error('[square-subscribe] subscription create failed', JSON.stringify(sub.data));
+      if (eligibleForTrial) {
+        // Nothing was sold -- give the card its trial back.
+        await admin.from('square_trial_cards').delete()
+          .eq('fingerprint', fingerprint).eq('user_id', user.id).is('square_subscription_id', null);
+      }
       return json({ error: 'Subscription could not be started' }, 502);
     }
     const subscriptionId = sub.data?.subscription?.id;
+    if (eligibleForTrial) {
+      await admin.from('square_trial_cards')
+        .update({ square_subscription_id: subscriptionId })
+        .eq('fingerprint', fingerprint);
+    }
 
-    // 4) Grant the tier immediately (webhook keeps it renewed / revokes on cancel).
-    const nowIso = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000).toISOString();
+    // 5) Access only after payment clears (Edward 2026-12-10).
+    //    - Genuine first trial: there is no charge to wait for, so access
+    //      starts now and lasts the trial's free phase (read from the Square
+    //      catalog; two weeks if unreadable). The charge at the end of the
+    //      trial arrives as invoice.payment_made and extends it.
+    //    - Otherwise: the first invoice must be PAID. Square usually charges
+    //      a card on file within seconds, so check briefly here; if it has
+    //      not cleared yet, the row is written as 'pending' (no access) and
+    //      square-webhook grants on invoice.payment_made.
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let paid = false;
+    let expiresAt: string | null = null;
+    if (eligibleForTrial) {
+      const variation = await sq(`/v2/catalog/object/${trialVariationId}`, 'GET');
+      expiresAt = trialEndsAt(variation.ok ? variation.data?.object : null, nowMs);
+    } else {
+      paid = await firstInvoicePaid(subscriptionId, customerId);
+      if (paid) expiresAt = new Date(nowMs + 31 * 24 * 60 * 60 * 1000).toISOString();
+    }
+    const granted = eligibleForTrial || paid;
+
     const { error: subErr } = await admin.from('subscriptions').upsert(
       {
         user_id: user.id,
@@ -208,50 +303,33 @@ Deno.serve(async (req) => {
         tier: plan.tier,
         platform: 'web',
         expires_at: expiresAt,
-        is_active: true,
+        is_active: granted,
+        payment_state: eligibleForTrial ? 'trial' : paid ? 'paid' : 'pending',
         last_validated_at: nowIso,
         original_transaction_id: subscriptionId, // Square subscription id as the txn key
       },
       { onConflict: 'user_id,product_id' },
     );
-    if (subErr) console.error('[square-subscribe] grant upsert failed', subErr);
+    if (subErr) console.error('[square-subscribe] subscriptions upsert failed', subErr);
 
-    // Purchase confirmation. Fire-and-forget on purpose: the money has already
-    // moved and the entitlement is already granted, so a mail failure must not
-    // turn a successful payment into an error response. sendEmail never throws
-    // and no-ops when the provider key is unset.
-    const planLabel = plan.tier === 'pro' ? 'PepTalk Pro' : 'PepTalk+';
-    // When a trial applies, say WHEN billing starts. "Active" is true either
-    // way, but a free fortnight that silently becomes a $49.99 charge is the
-    // kind of surprise that produces chargebacks and one-star reviews.
-    const priceLine = eligibleForTrial
-      ? `Your first two weeks are free. After that it renews monthly at ` +
-        `$${(plan.amountCents / 100).toFixed(2)}.`
-      : `It renews monthly.`;
-    if (user.email) {
-      void sendEmail({
+    // Purchase confirmation only when access actually started; a pending
+    // payment gets the same email from square-webhook once it clears.
+    if (granted && user.email) {
+      sendSubscriptionActiveEmail({
         to: user.email,
-        subject: `Your ${planLabel} subscription is active`,
-        text:
-          `Your ${planLabel} subscription is active.
-
-` +
-          `${priceLine} You can change or cancel it any time from ` +
-          `Profile > Subscription in the app.
-
-` +
-          `PepTalk is for educational purposes only and does not provide ` +
-          `medical advice. Consult your healthcare provider before making ` +
-          `health decisions.`,
-        html: wrap(
-          `Your ${planLabel} subscription is active`,
-          `<p style="margin:0 0 12px;font-size:15px;line-height:1.55;">${priceLine}</p>
-           <p style="margin:0;font-size:15px;line-height:1.55;">You can change or cancel it any time from <strong>Profile &rsaquo; Subscription</strong> in the app.</p>`,
-        ),
+        tier: plan.tier,
+        trial: eligibleForTrial,
+        amountCents: plan.amountCents,
       });
     }
 
-    return json({ ok: true, subscriptionId, tier: plan.tier, trial: eligibleForTrial });
+    return json({
+      ok: true,
+      subscriptionId,
+      tier: plan.tier,
+      trial: eligibleForTrial,
+      pending: !granted,
+    });
   } catch (e) {
     // console.error alone put this in a log nobody reads. A card payment
     // failing on the live PWA produced "failed to call the edge function" on

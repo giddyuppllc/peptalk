@@ -121,22 +121,24 @@ export interface SquareSubPatch {
  * What a Square subscription.created / subscription.updated event should do to
  * our `subscriptions` row. Pure, so the money decision is unit-tested.
  *
- * Production (Sept 2026): web PepTalk+ buyers were told "You've used your 3
- * free Aimee messages" six to twelve minutes after paying, because an event
- * landing after the purchase turned the row inactive. The handler treated
- * every status except ACTIVE as revoke, and Square delivers events out of
- * order — a PENDING created-event processed after the ACTIVE one was enough.
+ * A subscription event NEVER GRANTS access (Edward, 2026-12-10: access only
+ * after payment clears). Access is granted by a PAID invoice
+ * (invoice.payment_made) or by a genuine first trial at sign-up. Square keeps
+ * a subscription ACTIVE after a failed charge, so treating ACTIVE as "paid"
+ * would undo every revoke.
  *
- *  - ACTIVE, PENDING       → access. PENDING is a subscription being set up or
- *                            starting; square-subscribe already granted it.
- *  - CANCELED              → access until the end of the paid-through date
- *                            (Square cancels at period end), then off.
- *  - DEACTIVATED, PAUSED   → off (billing failure / hard stop / paused).
- *  - anything else         → no change. Unknown is never a reason to revoke.
+ *  - ACTIVE, PENDING  → never revoke (Square delivers events out of order; the
+ *                       Sept 2026 lock-out was a late PENDING revoking a paid
+ *                       row). For a row in good standing (paid / trial /
+ *                       legacy NULL) the paid-through date may EXTEND expiry;
+ *                       a pending / failed / refunded row is left untouched.
+ *  - CANCELED         → keep whatever access the row has until the end of the
+ *                       paid-through date (never turns access ON), then off.
+ *  - DEACTIVATED, PAUSED → off.
+ *  - anything else    → no change. Unknown is never a reason to revoke.
  *
- * expires_at never moves BACKWARDS for an active row: an older, re-delivered
- * event with an earlier charged-through date must not shorten a period that a
- * later invoice already extended.
+ * expires_at never moves BACKWARDS on ACTIVE/PENDING: an older, re-delivered
+ * event must not shorten a period a later invoice already extended.
  */
 export function squareSubscriptionPatch(input: {
   status?: string | null;
@@ -144,21 +146,26 @@ export function squareSubscriptionPatch(input: {
   timezone?: string | null;
   nowMs: number;
   existingExpiresAt?: string | null;
+  /** subscriptions.payment_state of the row (NULL for legacy rows). */
+  paymentState?: string | null;
 }): SquareSubPatch {
   const status = (input.status ?? '').toUpperCase();
   const endMs = input.chargedThroughDate
     ? squareDateEndMs(input.chargedThroughDate, input.timezone || 'America/New_York')
     : null;
   const existingMs = input.existingExpiresAt ? new Date(input.existingExpiresAt).getTime() : NaN;
-  const later = (a: number | null) =>
-    a == null ? undefined : new Date(Number.isFinite(existingMs) ? Math.max(a, existingMs) : a).toISOString();
+  const later = (a: number) =>
+    new Date(Number.isFinite(existingMs) ? Math.max(a, existingMs) : a).toISOString();
 
   if (status === 'ACTIVE' || status === 'PENDING') {
-    return { is_active: true, ...(endMs != null ? { expires_at: later(endMs) } : {}) };
+    const state = input.paymentState ?? null;
+    if (state === 'pending' || state === 'failed' || state === 'refunded') return {};
+    return endMs != null ? { expires_at: later(endMs) } : {};
   }
   if (status === 'CANCELED') {
     if (endMs == null) return { is_active: false };
-    return { is_active: endMs > input.nowMs, expires_at: new Date(endMs).toISOString() };
+    if (endMs > input.nowMs) return { expires_at: new Date(endMs).toISOString() };
+    return { is_active: false, expires_at: new Date(endMs).toISOString() };
   }
   if (status === 'DEACTIVATED' || status === 'PAUSED') {
     return { is_active: false, ...(endMs != null ? { expires_at: new Date(endMs).toISOString() } : {}) };
