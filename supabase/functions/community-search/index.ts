@@ -10,6 +10,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { reportError } from '../_shared/sentry.ts';
+import { attachMaskedAuthors, type AuthorRow } from '../_shared/communityAuthors.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SUPABASE_ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
@@ -27,17 +28,22 @@ function json(body: unknown, status = 200) {
   });
 }
 
-// Mirror the community_posts_feed view's anonymity masking: anonymous posts
-// must never expose their author's real user_id to anyone but the author.
-// The view returns NULL user_id for is_anonymous rows the viewer doesn't own,
-// but this function reads the BASE table, so we mask in code here.
-function maskAnonymous<T extends { user_id: string | null; is_anonymous?: boolean }>(
-  posts: T[],
-  viewerId: string,
-): T[] {
-  return posts.map((p) =>
-    p.is_anonymous && p.user_id !== viewerId ? { ...p, user_id: null } : p,
-  );
+// user_id on community_posts is not readable by the caller's role (migration
+// 20261210000100 -- it de-anonymised anonymous posts). The search runs with
+// the caller's client so RLS still picks the visible rows; the authors of
+// exactly those rows are then read with the service role and masked by the
+// shared, unit-tested attachMaskedAuthors.
+const SUPABASE_SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+
+async function withAuthors<T extends { id: string }>(posts: T[], viewerId: string) {
+  if (posts.length === 0) return [];
+  const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+  const { data, error } = await admin
+    .from('community_posts')
+    .select('id, user_id, is_anonymous')
+    .in('id', posts.map((p) => p.id));
+  if (error) console.warn('[community-search] author lookup failed:', error.message);
+  return attachMaskedAuthors(posts, (data ?? []) as AuthorRow[], viewerId);
 }
 
 Deno.serve(async (req) => {
@@ -55,7 +61,8 @@ Deno.serve(async (req) => {
     if (authErr || !user) return json({ error: 'Invalid session' }, 401);
 
     const body = await req.json().catch(() => ({}));
-    const q = String(body?.q ?? '').trim();
+    // Bounded: an unbounded string goes straight into a tsquery / ILIKE scan.
+    const q = String(body?.q ?? '').trim().slice(0, 200);
     const topicSlug = body?.topicSlug ? String(body.topicSlug) : null;
 
     if (q.length < 2) return json({ posts: [] });
@@ -66,7 +73,7 @@ Deno.serve(async (req) => {
     // operators, no injection.
     let query = supabase
       .from('community_posts')
-      .select('id, user_id, topic_slug, title, body, reaction_count, comment_count, is_anonymous, created_at')
+      .select('id, topic_slug, title, body, reaction_count, comment_count, is_anonymous, created_at')
       .eq('is_deleted', false)
       .textSearch('fts', q, { type: 'websearch', config: 'english' })
       .limit(30);
@@ -90,14 +97,14 @@ Deno.serve(async (req) => {
       const pattern = `%${q.replace(/[%_\\]/g, (m) => `\\${m}`)}%`;
       let titleQ = supabase
         .from('community_posts')
-        .select('id, user_id, topic_slug, title, body, reaction_count, comment_count, is_anonymous, created_at')
+        .select('id, topic_slug, title, body, reaction_count, comment_count, is_anonymous, created_at')
         .eq('is_deleted', false)
         .ilike('title', pattern)
         .order('created_at', { ascending: false })
         .limit(30);
       let bodyQ = supabase
         .from('community_posts')
-        .select('id, user_id, topic_slug, title, body, reaction_count, comment_count, is_anonymous, created_at')
+        .select('id, topic_slug, title, body, reaction_count, comment_count, is_anonymous, created_at')
         .eq('is_deleted', false)
         .ilike('body', pattern)
         .order('created_at', { ascending: false })
@@ -118,10 +125,10 @@ Deno.serve(async (req) => {
           (b.created_at ?? '').localeCompare(a.created_at ?? ''),
         )
         .slice(0, 30);
-      return json({ posts: maskAnonymous(merged, user.id) });
+      return json({ posts: await withAuthors(merged, user.id) });
     }
 
-    return json({ posts: maskAnonymous(data ?? [], user.id) });
+    return json({ posts: await withAuthors(data ?? [], user.id) });
   } catch (err) {
     reportError('community-search', err);
     console.error('[community-search]', err);

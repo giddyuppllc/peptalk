@@ -56,6 +56,7 @@ import {
 } from 'npm:@aws-sdk/client-s3@3.658.1';
 import { getSignedUrl } from 'npm:@aws-sdk/s3-request-presigner@3.658.1';
 import { reportError } from '../_shared/sentry.ts';
+import { communityImageKey } from '../_shared/uploadKey.ts';
 
 const ALLOWED_TYPES = new Set([
   'image/jpeg',
@@ -118,7 +119,6 @@ Deno.serve(async (req: Request) => {
   );
   const { data: userData, error: authErr } = await supabase.auth.getUser(token);
   if (authErr || !userData?.user) return json({ error: 'Invalid auth token' }, 401);
-  const userId = userData.user.id;
 
   // 2. Body
   let body: { contentType?: string; size?: number; kind?: string };
@@ -140,12 +140,12 @@ Deno.serve(async (req: Request) => {
   }
   const kind = body.kind && ALLOWED_KINDS.has(body.kind) ? body.kind : 'post';
 
-  // 3. Mint a deterministic key under the user's namespace. UUID + date
-  //    keeps keys collision-free even if two devices upload at the
-  //    same second; the date prefix makes lifecycle/cleanup queries easy.
+  // 3. Mint the key. UUID + date keeps keys collision-free; the date prefix
+  //    makes lifecycle/cleanup queries easy. No user id in the key or the
+  //    object metadata: the public URL is the key, and an anonymous post's
+  //    image URL must not name its author (see _shared/uploadKey.ts).
   const ext = TYPE_TO_EXT[contentType];
-  const datePrefix = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-  const objectKey = `${kind}/${userId}/${datePrefix}/${crypto.randomUUID()}.${ext}`;
+  const objectKey = communityImageKey(kind, ext, new Date(), crypto.randomUUID());
 
   // 4. Sign a PUT URL. ContentLength + ContentType are *unsigned* here
   //    so the client can attach the real values; R2 enforces the
@@ -166,7 +166,6 @@ Deno.serve(async (req: Request) => {
       ContentType: contentType,
       ContentLength: size,
       Metadata: {
-        'user-id': userId,
         kind,
       },
     });

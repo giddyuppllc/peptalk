@@ -28,8 +28,10 @@ interface ReportRow {
   created_at: string;
   post_id: string | null;
   comment_id: string | null;
-  post_snapshot?: { id: string; title: string; body: string; user_id: string; is_deleted: boolean } | null;
-  comment_snapshot?: { id: string; body: string; user_id: string; is_deleted: boolean } | null;
+  // user_id is deliberately not selected: authors of anonymous posts are not
+  // client-readable (migration 20261210000100).
+  post_snapshot?: { id: string; title: string; body: string; is_deleted: boolean } | null;
+  comment_snapshot?: { id: string; body: string; is_deleted: boolean } | null;
 }
 
 /**
@@ -83,8 +85,8 @@ export default function CommunityAdminQueue() {
         .select(`
           id, reporter_id, reason, notes, status, created_at,
           post_id, comment_id,
-          post_snapshot:community_posts!community_reports_post_id_fkey ( id, title, body, user_id, is_deleted ),
-          comment_snapshot:community_comments!community_reports_comment_id_fkey ( id, body, user_id, is_deleted )
+          post_snapshot:community_posts!community_reports_post_id_fkey ( id, title, body, is_deleted ),
+          comment_snapshot:community_comments!community_reports_comment_id_fkey ( id, body, is_deleted )
         `)
         .eq('status', 'pending')
         .order('created_at', { ascending: false })
