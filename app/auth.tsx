@@ -29,6 +29,10 @@ export default function AuthScreen() {
   const [lastName, setLastName] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [error, setError] = useState('');
+  // Set when sign-in failed because the email is not confirmed yet -- offers
+  // to send the confirmation link again.
+  const [unconfirmedEmail, setUnconfirmedEmail] = useState<string | null>(null);
+  const [resending, setResending] = useState(false);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
 
   const login = useAuthStore((s) => s.login);
@@ -46,6 +50,7 @@ export default function AuthScreen() {
       return;
     }
     setError('');
+    setUnconfirmedEmail(null);
     try {
       await login(normalizedEmail, password);
       // Signing in is not the same as having been onboarded, and this used to
@@ -72,6 +77,7 @@ export default function AuthScreen() {
       // err.message directly is what left users staring at "Failed to fetch".
       const described = describeAuthError(err);
       setError(described.message);
+      if (described.kind === 'email_not_confirmed') setUnconfirmedEmail(normalizedEmail);
       captureException(err, {
         source: 'auth.login',
         extra: { kind: described.kind, raw: described.raw },
@@ -122,6 +128,39 @@ export default function AuthScreen() {
         source: 'auth.signup',
         extra: { kind: described.kind, raw: described.raw },
       });
+    }
+  };
+
+  // Email confirmation is required for new accounts. A link can expire or
+  // land in spam, so an unconfirmed user needs a way to get another one.
+  // Same answer whatever Supabase says (except rate limiting), so this can't
+  // be used to probe which emails have accounts.
+  const handleResendConfirmation = async () => {
+    if (!unconfirmedEmail || resending) return;
+    setResending(true);
+    try {
+      const { supabase } = await import('../src/services/supabase');
+      const { error: resendErr } = await (supabase as any).auth.resend({
+        type: 'signup',
+        email: unconfirmedEmail,
+        options: { emailRedirectTo: authRedirectUrl() },
+      });
+      if (resendErr && describeAuthError(resendErr).kind === 'rate_limited') {
+        setError(describeAuthError(resendErr).message);
+        return;
+      }
+      Alert.alert(
+        'Check your email',
+        `We sent a new confirmation link to ${unconfirmedEmail}. Tap the link, then sign in here.`,
+      );
+    } catch (err: any) {
+      if (__DEV__) console.warn('[auth] resend confirmation threw:', err);
+      Alert.alert(
+        'Check your email',
+        `We sent a new confirmation link to ${unconfirmedEmail}. Tap the link, then sign in here.`,
+      );
+    } finally {
+      setResending(false);
     }
   };
 
@@ -274,6 +313,21 @@ export default function AuthScreen() {
                   )}
                 </View>
               </TouchableOpacity>
+
+              {unconfirmedEmail ? (
+                <TouchableOpacity
+                  style={s.forgotBtn}
+                  onPress={handleResendConfirmation}
+                  disabled={resending}
+                  accessibilityRole="button"
+                  accessibilityLabel="Resend confirmation email"
+                  accessibilityState={{ disabled: resending, busy: resending }}
+                >
+                  <Text style={s.forgotText}>
+                    {resending ? 'Sending confirmation email…' : 'Resend confirmation email'}
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
 
               <TouchableOpacity
                 style={s.forgotBtn}

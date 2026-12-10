@@ -6,6 +6,7 @@
  */
 
 import { Platform } from 'react-native';
+import { shouldSendWelcome } from '../lib/welcomeEmail';
 import { create } from 'zustand';
 import { withTimeout, AUTH_TIMEOUT_MS } from '../lib/withTimeout';
 import { createJSONStorage, persist } from 'zustand/middleware';
@@ -170,6 +171,9 @@ export const useAuthStore = create<AuthStore>()(
           };
 
           set({ user: appUser, isAuthenticated: true, isLoading: false });
+          if (shouldSendWelcome(profile, data.user.created_at, Date.now())) {
+            void db.functions.invoke('send-welcome-email').catch(() => {});
+          }
           // Forward the user id (no email/PII — telemetry.setUser strips
           // those in beforeSend) so Sentry groups events per-user and
           // ops can see which user hit a given crash.
@@ -399,6 +403,9 @@ export const useAuthStore = create<AuthStore>()(
           };
 
           set({ user: appUser, isAuthenticated: true, hasHydrated: true });
+          if (shouldSendWelcome(profile as { welcome_email_sent_at?: string | null } | null, session.user.created_at, Date.now())) {
+            void db.functions.invoke('send-welcome-email').catch(() => {});
+          }
         } catch {
           // Reaching here now means something OTHER than a reachability problem
           // (getSession's own failure is handled above, and the profile read has
