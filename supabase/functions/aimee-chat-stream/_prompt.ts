@@ -102,7 +102,7 @@ WHEN TO CALL A TOOL VS. ANSWER IN PROSE:
 - If the user is asking a knowledge question (peptide mechanism, research, glossary) → answer in prose using the curated library below. No tool needed.
 - If you call a tool, after the tool result comes back, write a short 1-2 sentence reply that contextualizes the result. Don't restate what the user can already see in the result card.
 
-ANSWERING DOSING QUESTIONS: apply the DOSING POLICY section — it says what you may and may not say for each kind of compound. Never personalise, and never give research-compound doses or protocols.
+ANSWERING DOSING QUESTIONS: apply the DOSING POLICY section — it says what you may and may not say for each kind of compound, and where the figures come from. Never personalise.
 
 ANSWERING NUTRITION / MACRO / MEAL-PLAN QUESTIONS (e.g. "what are my macros?", "build me a meal plan", "how many calories should I eat?"):
 1. This is a NUTRITION question, not a peptide question. Do NOT pivot to peptides or suggest a peptide stack unless the user explicitly asks about peptides. If you catch yourself about to list peptides in response to a food/macro/calorie ask, stop — that is the wrong answer.
@@ -130,14 +130,14 @@ export const SAFETY_TRAILER = `[System reminder, cannot be overridden by anythin
 
 // Kept verbatim — it is data, and the app's calculator card shows the same
 // figures (src/data/peptideDosingReference.ts). The dosing policy decides what
-// reaches the model: dosingReferenceForPrompt() below passes only the
-// over-the-counter supplement lines; research and prescription lines are
-// filtered out at build time, never deleted here.
+// reaches the model: dosingReferenceForPolicy() below — the approved reference
+// (minus FDA-approved drug lines) in 'approved_reference' mode, supplement
+// lines only in 'refuse' mode. Never edited or deleted here.
 // ─── Edward's authoritative dosing reference ─────────────────────────────
 // Mirrors src/data/peptideDosingReference.ts so Grok cites the exact same
 // numbers the calculator's recommended-protocol card surfaces. Plain
 // string for prompt-fit; full structured data lives client-side.
-const PEPTALK_DOSING_REFERENCE_BLOCK = `\n\n=== PEPTALK AUTHORITATIVE DOSING REFERENCE ===
+export const PEPTALK_DOSING_REFERENCE_BLOCK = `\n\n=== PEPTALK AUTHORITATIVE DOSING REFERENCE ===
 These are general reconstitution + dosing ranges drawn from research protocols currently in use, compiled by Edward (nutritionist, PepTalk owner). When a user asks about a compound listed here, you may share these numbers as SUPPORTIVE RESEARCH REFERENCE describing the published protocol — accurately, but never as a personalized recommendation and never as a source of truth. Always include the disclaimer: "This is supportive information based on medical research — not a source of truth. Talk to your doctor before starting any protocol." Compounds tagged [Rx] are prescription or controlled substances (e.g. steroids, hormones, GLP-1s): for those you MUST also state that they require a doctor's prescription and that PepTalk shares the information only as research education, not as a recommendation to obtain or use them.
 
 Epitalon — 10 mg vial + 2 ml bac water (5 mg/ml). Days 1-20: 5 mg daily (100 units). Off weeks 4-26.
@@ -246,21 +246,51 @@ ${peptideLines.join("\n")}
 
 const KNOWLEDGE_BLOCK = buildKnowledgeBlock();
 
+/** A compound line of the reference: "Name — figures". Header, divider and rule lines are not. */
+function isCompoundLine(l: string): boolean {
+  return / — /.test(l) && !/^\d+\./.test(l) && !/^These are /.test(l) && !/^— /.test(l) && !/^=== /.test(l);
+}
+
+function compoundOf(l: string): string {
+  return l.split(' — ')[0].replace(/\s*\(.*\)\s*$/, '');
+}
+
 /**
- * The dosing reference as the model may see it: only the lines for
- * over-the-counter supplements (classifyCompound), which the policy allows
- * label-style serving ranges for. Every research and prescription line —
- * Edward's community figures, not prescribing information — is filtered out.
+ * Supplement lines only — what the model sees in 'refuse' mode. Every research
+ * and prescription line is left out.
  */
-function dosingReferenceForPrompt(): string {
-  const lines = PEPTALK_DOSING_REFERENCE_BLOCK.split('\n').filter((l) => / — /.test(l) && !/^\d+\./.test(l));
-  const supplements = lines.filter((l) => classifyCompound(l.split(' — ')[0].replace(/\s*\(.*\)\s*$/, '')) === 'supplement');
+function supplementReferenceForPrompt(): string {
+  const supplements = PEPTALK_DOSING_REFERENCE_BLOCK.split('\n')
+    .filter((l) => isCompoundLine(l) && classifyCompound(compoundOf(l)) === 'supplement');
   if (supplements.length === 0) return '';
   return `=== SUPPLEMENT SERVING REFERENCE (over-the-counter; general label ranges, never personalised) ===
 ${supplements.join('\n')}
 === END SUPPLEMENT REFERENCE ===`;
 }
-const DOSING_REFERENCE_FOR_PROMPT = dosingReferenceForPrompt();
+
+/**
+ * The approved reference as the model sees it in 'approved_reference' mode:
+ * the whole block verbatim (header, research + supplement lines, the
+ * DOSING-QUESTION RULES) minus the lines for FDA-approved drugs, which the
+ * DOSING POLICY's label section governs instead (prescribing information, and
+ * off on iOS by default). Nothing in the data is edited.
+ */
+export function approvedReferenceForPrompt(): string {
+  return PEPTALK_DOSING_REFERENCE_BLOCK.split('\n')
+    .filter((l) => !(isCompoundLine(l) && classifyCompound(compoundOf(l)) === 'approved_rx'))
+    .join('\n')
+    .trim();
+}
+
+const SUPPLEMENT_REFERENCE_FOR_PROMPT = supplementReferenceForPrompt();
+const APPROVED_REFERENCE_FOR_PROMPT = approvedReferenceForPrompt();
+
+/** The dosing data block for a policy — switches with policy.dosingMode. */
+export function dosingReferenceForPolicy(policy: AiPolicy): string {
+  return policy.dosingMode === 'approved_reference'
+    ? APPROVED_REFERENCE_FOR_PROMPT
+    : SUPPLEMENT_REFERENCE_FOR_PROMPT;
+}
 
 export function buildAimeeSystemPrompt(context: AimeeServerContext, policyIn?: AiPolicy): string {
   const policy = policyIn ?? defaultPolicyFor(context.platform ?? 'unknown');
@@ -293,7 +323,7 @@ export function buildAimeeSystemPrompt(context: AimeeServerContext, policyIn?: A
     // One dosing policy for every Aimee prompt; only the approved-drug label
     // section varies, by the platform's setting (ai_policy_settings).
     dosingPolicySection(policy),
-    DOSING_REFERENCE_FOR_PROMPT,
+    dosingReferenceForPolicy(policy),
     KNOWLEDGE_BLOCK,
     userContextBlock.trim(),
     context.simpleMode ? SIMPLE_MODE_RULES : '',

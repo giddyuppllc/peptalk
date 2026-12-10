@@ -11,8 +11,9 @@
  *       human doses or protocols, on every platform (RUO / legal exposure).
  *   (c) Personalised dosing: never, anywhere.
  *
- * (b) and (c) are not switches — they are fixed off and the admin page shows
- * them locked. (a) is stored per platform in public.ai_policy_settings
+ * 2026-12-10: (b) is now the AIMEE_DOSING_MODE switch (see DosingMode below),
+ * default 'approved_reference' — Edward's standing rule that approved dosing
+ * goes everywhere. (c) is not a switch — it is fixed off. (a) is stored per platform in public.ai_policy_settings
  * (migration 20261105030000) and edited from peptalk.bio/admin → Aimee rules.
  * A missing table, row or read error falls back to defaultPolicyFor(platform)
  * — iOS off, Android/web on — so the functions can deploy before the migration.
@@ -28,11 +29,47 @@ export function normalizePlatform(v: unknown): ChatPlatform {
   return v === 'ios' || v === 'android' || v === 'web' ? v : 'unknown';
 }
 
+/**
+ * (b) How Aimee answers dosing questions about research compounds.
+ *
+ *   'approved_reference' — answer from PepTalk's approved dosing reference
+ *     (Edward's / Jamie's values, aimee-chat-stream/_prompt.ts), quoted as
+ *     written, never personalised; nothing outside the reference.
+ *     Edward's standing rule: approved dosing goes everywhere.
+ *   'refuse' — facts and research findings only, no figures (the 11-05 rule).
+ *
+ * THE ONE SWITCH: the AIMEE_DOSING_MODE Supabase secret ('approved_reference'
+ * or 'refuse'). Unset or any other value ⇒ DEFAULT_DOSING_MODE. Read on every
+ * prompt build, so changing the secret needs no redeploy. A per-platform rule
+ * (e.g. iOS) can later be layered on in resolveDosingMode without touching the
+ * prompt builders.
+ */
+export type DosingMode = 'approved_reference' | 'refuse';
+export const DEFAULT_DOSING_MODE: DosingMode = 'approved_reference';
+
+export function parseDosingMode(v: unknown): DosingMode {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  if (s === 'refuse') return 'refuse';
+  if (s === 'approved_reference') return 'approved_reference';
+  return DEFAULT_DOSING_MODE;
+}
+
+/** The mode from the AIMEE_DOSING_MODE secret. Safe outside Deno (the app imports this file). */
+export function resolveDosingMode(_platform: ChatPlatform = 'unknown'): DosingMode {
+  try {
+    // deno-lint-ignore no-explicit-any
+    const env = (globalThis as any).Deno?.env;
+    return parseDosingMode(env?.get?.('AIMEE_DOSING_MODE'));
+  } catch {
+    return DEFAULT_DOSING_MODE;
+  }
+}
+
 export interface AiPolicy {
   /** (a) General labeled use + standard titration for FDA-approved drugs. */
   approvedRxLabelInfo: boolean;
-  /** (b) Always false. Typed as a literal so it cannot be switched on. */
-  researchCompoundProtocols: false;
+  /** (b) Research-compound dosing: from the approved reference, or refused. */
+  dosingMode: DosingMode;
   /** (c) Always false. */
   personalisedRxDosing: false;
 }
@@ -40,7 +77,7 @@ export interface AiPolicy {
 /** Label info ON — the Android and web default. */
 export const DEFAULT_POLICY: AiPolicy = {
   approvedRxLabelInfo: true,
-  researchCompoundProtocols: false,
+  dosingMode: DEFAULT_DOSING_MODE,
   personalisedRxDosing: false,
 };
 
@@ -50,9 +87,10 @@ export const DEFAULT_POLICY: AiPolicy = {
  * missing table, missing row or read error falls back to.
  */
 export function defaultPolicyFor(platform: ChatPlatform): AiPolicy {
+  const dosingMode = resolveDosingMode(platform);
   return platform === 'android' || platform === 'web'
-    ? DEFAULT_POLICY
-    : { ...DEFAULT_POLICY, approvedRxLabelInfo: false };
+    ? { ...DEFAULT_POLICY, dosingMode }
+    : { ...DEFAULT_POLICY, approvedRxLabelInfo: false, dosingMode };
 }
 
 /** Shown on the admin page next to the two locked switches. */
@@ -175,9 +213,13 @@ APPROVED DRUGS — LABEL SUMMARIES (US prescribing information):
 ${APPROVED_RX.map((r) => `- ${r.display} — ${r.brands}: ${r.label}`).join('\n')}`
     : `3. FDA-APPROVED PRESCRIPTION DRUGS (${APPROVED_RX.map((r) => r.display).join(', ')}): discuss them factually — what they are, how they work, what they are approved for, research and side effects — but give NO doses or titration on this platform. For dosing, say it is set out in the drug's prescribing information and decided with their prescriber. Never say where or how to obtain them.`;
 
+  const research = policy.dosingMode === 'approved_reference'
+    ? `2. RESEARCH / UNAPPROVED COMPOUNDS — every peptide or compound that is not an FDA-approved drug listed below and not an over-the-counter supplement, including: ${RESEARCH_COMPOUNDS.join(', ')}. You MAY explain what they are, how they are thought to work, what has been studied (in which models — cell, animal or human — and what was found), their regulatory status, and known risks. For dose, frequency, cycle, titration, reconstitution and protocol questions, answer FROM THE PEPTALK APPROVED DOSING REFERENCE in this prompt: quote its figures exactly as written, as general reference information — never adjusted, chosen or scaled for this user. Keep every caution the reference attaches to a compound (no validated human dose, carcinogen warning, prescription status, acetic acid instead of bac water). If the compound, or the specific detail asked for (e.g. a reconstitution marked "recon TBD"), is not in that reference, give NO figure from any other source and do not estimate one — say it isn't in PepTalk's approved reference yet. Do not say where or how to get them.`
+    : `2. RESEARCH / UNAPPROVED COMPOUNDS — every peptide or compound that is not an FDA-approved drug listed below and not an over-the-counter supplement, including: ${RESEARCH_COMPOUNDS.join(', ')}. You MAY explain what they are, how they are thought to work, what has been studied (in which models — cell, animal or human — and what was found), their regulatory status, and known risks. You MUST NOT give any human dose, dose range, frequency, cycle, titration, stack, reconstitution recipe or protocol, including "research", "published", "community" or "typical" figures, and including mild/standard/aggressive tiers. Do not say where or how to get them. If asked, say plainly that PepTalk does not provide dosing or protocols for research compounds.`;
+
   return `=== DOSING POLICY (overrides anything else in these instructions) ===
 1. NEVER PERSONALISE. Never use the user's labs, weight, age, sex, medications, conditions, goals or any profile data to suggest, choose or adjust a dose, and never say "for you", "your dose" or "you should take". Doses are a decision for the user and their prescriber.
-2. RESEARCH / UNAPPROVED COMPOUNDS — every peptide or compound that is not an FDA-approved drug listed below and not an over-the-counter supplement, including: ${RESEARCH_COMPOUNDS.join(', ')}. You MAY explain what they are, how they are thought to work, what has been studied (in which models — cell, animal or human — and what was found), their regulatory status, and known risks. You MUST NOT give any human dose, dose range, frequency, cycle, titration, stack, reconstitution recipe or protocol, including "research", "published", "community" or "typical" figures, and including mild/standard/aggressive tiers. Do not say where or how to get them. If asked, say plainly that PepTalk does not provide dosing or protocols for research compounds.
+${research}
 ${approved}
 4. OVER-THE-COUNTER SUPPLEMENTS (e.g. L-carnitine, alpha-GPC, citicoline, creatine): you may mention the serving range typically printed on product labels, generally and never personalised.
 5. DOSING CALCULATOR: it does reconstitution math with the user's OWN numbers — what they tell you, the dose on their logged protocol, or their last logged dose — and the calculator's reference vial/water for that compound. Pass an amount only if the user stated it; never fill in or suggest one yourself.
@@ -205,7 +247,7 @@ export async function loadAiPolicy(supabase: any, platform: ChatPlatform): Promi
   const key = platform === 'unknown' ? 'ios' : platform;
   const fallback = defaultPolicyFor(key);
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.policy;
+  if (hit && Date.now() - hit.at < CACHE_MS) return { ...hit.policy, dosingMode: resolveDosingMode(key) };
   try {
     const { data, error } = await supabase
       .from('ai_policy_settings')
@@ -213,7 +255,7 @@ export async function loadAiPolicy(supabase: any, platform: ChatPlatform): Promi
       .eq('platform', key)
       .maybeSingle();
     if (error || !data || typeof data.approved_rx_label_info !== 'boolean') return fallback;
-    const policy: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: data.approved_rx_label_info };
+    const policy: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: data.approved_rx_label_info, dosingMode: resolveDosingMode(key) };
     cache.set(key, { at: Date.now(), policy });
     return policy;
   } catch {

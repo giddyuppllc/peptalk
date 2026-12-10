@@ -12,6 +12,7 @@
  */
 
 import { type AiPolicy, type ChatPlatform, defaultPolicyFor, dosingPolicySection } from '../_shared/rxPolicy.ts';
+import { dosingReferenceForPolicy } from '../aimee-chat-stream/_prompt.ts';
 
 export interface AimeeServerContext {
   tier?: 'free' | 'plus' | 'pro' | string;
@@ -82,7 +83,7 @@ WHAT YOU CAN DO:
 - Navigate users to screens in the app (---NAV_ACTION--- tags below)
 - Point the user at the control that logs data — you cannot write it on this path
 
-ANSWERING DOSING QUESTIONS: apply the DOSING POLICY section — it says what you may and may not say for each kind of compound. Never personalise, and never give research-compound doses or protocols. For reconstitution math with the user's own numbers you may add a NAV_ACTION to /doses/calculator.
+ANSWERING DOSING QUESTIONS: apply the DOSING POLICY section — it says what you may and may not say for each kind of compound. It also says where the figures come from. Never personalise. For reconstitution math with the user's own numbers you may add a NAV_ACTION to /doses/calculator.
 
 ANSWERING NUTRITION / MACRO / MEAL-PLAN QUESTIONS (e.g. "what are my macros?", "build me a meal plan", "how many calories should I eat?"):
 1. This is a NUTRITION question, not a peptide question. Do NOT pivot to peptides or suggest a peptide stack unless the user explicitly asks about peptides. If you catch yourself about to list peptides in response to a food/macro/calorie ask, stop — that is the wrong answer.
@@ -204,6 +205,7 @@ export function buildAimeeSystemPrompt(context: AimeeServerContext, policyIn?: A
     `Current tier: ${tier}.`,
     consentLine,
     dosingPolicySection(policy),
+    dosingReferenceForPolicy(policy),
     KNOWLEDGE_BLOCK,
     userContextBlock.trim(),
     context.simpleMode ? SIMPLE_MODE_RULES : '',

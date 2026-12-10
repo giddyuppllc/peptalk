@@ -11,14 +11,18 @@ import {
   defaultPolicyFor,
   loadAiPolicy,
   normalizePlatform,
+  parseDosingMode,
+  resolveDosingMode,
   type AiPolicy,
 } from './rxPolicy.ts';
 import { isSystemNoticeText } from './chatNotices.ts';
 import { usageFromWire } from '../aimee-chat-stream/_grok.ts';
 
 const ctx = { tier: 'pro', hasConsent: true };
-const ON: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: true };
-const OFF: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: false };
+const ON: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: true, dosingMode: 'refuse' };
+const OFF: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: false, dosingMode: 'refuse' };
+const REF_ON: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: true, dosingMode: 'approved_reference' };
+const REF_OFF: AiPolicy = { ...DEFAULT_POLICY, approvedRxLabelInfo: false, dosingMode: 'approved_reference' };
 const builders = [streamPrompt, legacyPrompt];
 
 /** Figures that used to be in the prompts for research compounds. */
@@ -34,7 +38,7 @@ Deno.test('classifier: approved drugs vs research compounds vs supplements', () 
   for (const n of ['L-Carnitine', 'alpha-gpc', 'creatine']) assertEquals(classifyCompound(n), 'supplement', n);
 });
 
-Deno.test('every prompt, every setting: no research-compound protocols or doses', () => {
+Deno.test('refuse mode, every prompt: no research-compound protocols or doses', () => {
   for (const build of builders) {
     for (const policy of [ON, OFF]) {
       const p = build(ctx, policy);
@@ -47,7 +51,7 @@ Deno.test('every prompt, every setting: no research-compound protocols or doses'
 
 Deno.test('every prompt, every setting: never personalised', () => {
   for (const build of builders) {
-    for (const policy of [ON, OFF]) {
+    for (const policy of [ON, OFF, REF_ON, REF_OFF]) {
       const p = build(ctx, policy);
       assertMatch(p, /NEVER PERSONALISE\. Never use the user's labs, weight, age, sex, medications, conditions, goals or any profile data to suggest, choose or adjust a dose/);
       assertFalse(/You CAN share specific dose figures/.test(p));
@@ -112,7 +116,7 @@ Deno.test('data is kept; the prompt filters it', () => {
   for (const s of ['Retatrutide (5 mg vial) — [Rx]', 'KLOW (GHK-Cu / KPV / BPC-157 / TB-500 blend) — 10 units', 'L-Carnitine — 300-1000 mg']) {
     assert(src.includes(s), `data line missing from source: ${s}`);
   }
-  // ...but only the over-the-counter supplement lines reach the model.
+  // ...and in refuse mode only the over-the-counter supplement lines reach the model.
   const p = streamPrompt(ctx, ON);
   assert(p.includes('L-Carnitine — 300-1000 mg'));
   assertFalse(p.includes('Retatrutide (5 mg vial)'));
@@ -130,9 +134,10 @@ Deno.test('settings: a row turns label info off, is cached, and unknown platform
   assertFalse((await loadAiPolicy(db, normalizePlatform('windows'))).approvedRxLabelInfo);
   assertEquals(db.reads, 1);
   // The two locked switches cannot be read as on.
-  const p = await loadAiPolicy(fakeDb({ approved_rx_label_info: true, research_compound_protocols: true }), 'web');
-  assertEquals(p.researchCompoundProtocols, false);
+  // Personalised dosing cannot be read as on, and the DB row cannot set the dosing mode.
+  const p = await loadAiPolicy(fakeDb({ approved_rx_label_info: true, research_compound_protocols: true, dosing_mode: 'refuse' }), 'web');
   assertEquals(p.personalisedRxDosing, false);
+  assertEquals(p.dosingMode, resolveDosingMode('web'));
 });
 
 Deno.test('paywall notices are recognised; Aimee answers are not', () => {
@@ -148,4 +153,75 @@ Deno.test('usage: output counts every non-prompt token, reasoning included', () 
   assertEquals(usageFromWire({ prompt_tokens: 10000, completion_tokens: 300, total_tokens: 12300 }), { input_tokens: 10000, output_tokens: 2300 });
   assertEquals(usageFromWire({ prompt_tokens: 10000, completion_tokens: 2300, total_tokens: 12300 }), { input_tokens: 10000, output_tokens: 2300 });
   assertEquals(usageFromWire({ prompt_tokens: 100, completion_tokens: 50, completion_tokens_details: { reasoning_tokens: 200 } }), { input_tokens: 100, output_tokens: 250 });
+});
+
+// ─── Dosing mode switch (AIMEE_DOSING_MODE) ─────────────────────────────
+
+const APPROVED_REFERENCE_SNIPPETS = [
+  'BPC-157 — 10 mg vial + 3 ml bac water (3.33 mg/ml). Daily: 333 mcg (10 units).',
+  'Retatrutide (5 mg vial) — [Rx] 1 ml bac water (5 mg/ml).',
+  'KLOW (GHK-Cu / KPV / BPC-157 / TB-500 blend) — 10 units',
+  'Cardarine (GW-501516) — [Rx] [KNOWN ANIMAL CARCINOGEN — DO NOT USE]',
+  'IGF-1 LR3 — 10 mg vial + 3 ml ACETIC ACID water',
+  'DOSING-QUESTION RULES',
+  'L-Carnitine — 300-1000 mg',
+];
+
+Deno.test('mode parsing: only the two literal values; anything else is the default', () => {
+  assertEquals(parseDosingMode('refuse'), 'refuse');
+  assertEquals(parseDosingMode(' REFUSE\n'), 'refuse');
+  assertEquals(parseDosingMode('approved_reference'), 'approved_reference');
+  for (const v of [undefined, null, '', 'off', 'true', 1]) assertEquals(parseDosingMode(v), 'approved_reference', String(v));
+});
+
+Deno.test('approved_reference mode, every prompt: quotes the approved reference, nothing outside it', () => {
+  for (const build of builders) {
+    for (const policy of [REF_ON, REF_OFF]) {
+      const p = build(ctx, policy);
+      for (const s of APPROVED_REFERENCE_SNIPPETS) assert(p.includes(s), `missing from prompt: ${s}`);
+      assertMatch(p, /answer FROM THE PEPTALK APPROVED DOSING REFERENCE/);
+      assertMatch(p, /isn't in PepTalk's approved reference yet/);
+      assertMatch(p, /give NO figure from any other source and do not estimate one/);
+      assertFalse(p.includes('PepTalk does not provide dosing or protocols for research compounds'));
+      assertFalse(p.includes('MUST NOT give any human dose'));
+    }
+  }
+});
+
+Deno.test('approved_reference mode: FDA-approved drug lines stay under the label section', () => {
+  for (const build of builders) {
+    const off = build(ctx, REF_OFF);
+    // Reference lines for approved drugs are not in the prompt — the label section decides.
+    for (const s of ['Semaglutide — [Rx] 10 mg vial', 'Tesamorelin — [Rx] 10 mg vial', 'PT-141 — [Rx]', 'Methylene Blue — [Rx]', 'HCG — [Rx] 500-1000 IU', 'SS-31 (Elamipretide) — FDA-APPROVED']) {
+      assertFalse(off.includes(s), `approved-drug reference line leaked: ${s}`);
+    }
+    assertMatch(off, /give NO doses or titration on this platform/);
+    assert(build(ctx, REF_ON).includes('APPROVED DRUGS — LABEL SUMMARIES'));
+  }
+});
+
+Deno.test('the switch is the only difference: flipping it flips the research rule both ways', () => {
+  for (const build of builders) {
+    const ref = build(ctx, REF_ON);
+    const refuse = build(ctx, ON);
+    assert(ref.includes('BPC-157 — 10 mg vial'));
+    assertFalse(refuse.includes('BPC-157 — 10 mg vial'));
+    assertMatch(refuse, /MUST NOT give any human dose/);
+    assertFalse(/MUST NOT give any human dose/.test(ref));
+  }
+});
+
+Deno.test('AIMEE_DOSING_MODE secret drives the platform defaults', () => {
+  const prev = Deno.env.get('AIMEE_DOSING_MODE');
+  try {
+    Deno.env.set('AIMEE_DOSING_MODE', 'refuse');
+    assertEquals(defaultPolicyFor('web').dosingMode, 'refuse');
+    assertMatch(streamPrompt({ ...ctx, platform: 'web' }), /MUST NOT give any human dose/);
+    Deno.env.delete('AIMEE_DOSING_MODE');
+    assertEquals(defaultPolicyFor('ios').dosingMode, 'approved_reference');
+    assert(streamPrompt({ ...ctx, platform: 'ios' }).includes('BPC-157 — 10 mg vial'));
+  } finally {
+    if (prev === undefined) Deno.env.delete('AIMEE_DOSING_MODE');
+    else Deno.env.set('AIMEE_DOSING_MODE', prev);
+  }
 });
