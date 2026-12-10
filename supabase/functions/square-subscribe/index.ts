@@ -118,25 +118,36 @@ Deno.serve(async (req) => {
     // re-subscribing would hand out another free fortnight every time.
     let eligibleForTrial = false;
     if (promoWindowOpen && trialVariationId) {
-      const { count } = await admin
+      const { count, error: countErr } = await admin
         .from('subscriptions')
         .select('id', { count: 'exact', head: true })
         .eq('user_id', user.id);
-      eligibleForTrial = (count ?? 0) === 0;
+      // A failed read is NOT "no prior subscription": count is null then, and
+      // `(count ?? 0) === 0` handed out a free fortnight on every DB hiccup.
+      eligibleForTrial = !countErr && count === 0;
     }
     const planVariationId = eligibleForTrial ? trialVariationId : standardVariationId;
 
     // Guard against double-charging: refuse if the user already has an active web
     // subscription (they'd otherwise get a second Square subscription + charge).
-    const { data: existing } = await admin
+    //
+    // .limit(1) rather than .maybeSingle(): with TWO active web rows (one per
+    // product) maybeSingle() returns an error and data=null, which read as
+    // "no subscription" and charged a third time. A failed read refuses
+    // instead of guessing -- charging twice is the worse outcome.
+    const { data: existing, error: existingErr } = await admin
       .from('subscriptions')
       .select('tier')
       .eq('user_id', user.id)
       .eq('platform', 'web')
       .eq('is_active', true)
       .gt('expires_at', new Date().toISOString())
-      .maybeSingle();
-    if (existing) {
+      .limit(1);
+    if (existingErr) {
+      console.error('[square-subscribe] existing-subscription check failed', existingErr);
+      return json({ error: 'Subscription error' }, 503);
+    }
+    if (existing && existing.length > 0) {
       return json({ error: 'You already have an active subscription. Manage it from your account.' }, 409);
     }
 

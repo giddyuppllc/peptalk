@@ -35,6 +35,9 @@ const corsHeaders = {
 
 const CODE_REGEX = /^[A-Z0-9]{4,12}$/;
 
+/** Redemption attempts (hits and misses) per user per UTC day. */
+const MAX_ATTEMPTS_PER_DAY = 10;
+
 function jsonResp(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -65,6 +68,27 @@ Deno.serve(async (req) => {
     }
 
     const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+
+    // Per-user daily attempt cap. Without it this endpoint is a free oracle:
+    // 'Code not found' (404) vs 'no longer active' / 'expired' (410) lets a
+    // script enumerate the 4-12 char code space and harvest live agent codes
+    // (and their apple_offer_code). Counted BEFORE the lookup so misses count.
+    // Atomic via bump_ai_usage (service role); fails CLOSED.
+    {
+      const { data: rl, error: rlErr } = await admin.rpc('bump_ai_usage', {
+        p_user_id: user.id,
+        p_function_name: 'redeem-referral-code',
+        p_date: new Date().toISOString().slice(0, 10),
+      });
+      if (rlErr) {
+        console.error('[redeem-referral-code] attempt cap check failed; failing closed:', rlErr);
+        return jsonResp({ error: 'Lookup failed.' }, 503);
+      }
+      const attempts = Array.isArray(rl) && rl[0] ? ((rl[0] as { count?: number }).count ?? 0) : 0;
+      if (attempts > MAX_ATTEMPTS_PER_DAY) {
+        return jsonResp({ error: 'Too many attempts. Try again tomorrow.' }, 429);
+      }
+    }
 
     // Check the user hasn't already redeemed.
     const { data: existing } = await admin
