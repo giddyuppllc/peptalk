@@ -2,19 +2,26 @@
  * SBB HQ federation (2026-12-10): read-only numbers for the SBB HQ command center.
  * Contract: docs/peptalk-federation-contract.md in giddyuppllc/brand-command.
  *
- * Read only. GET /health, /summary, /members. HMAC-signed requests from SBB HQ.
+ * Reads: GET /health, /summary, /members. HMAC-signed requests from SBB HQ.
+ * Admin (2026-12-10): /admin/* -- member detail, comps, suspend, password
+ * reset, Square cancel / refund, community moderation, Aimee settings, finance.
+ * See _shared/sbbhqAdmin.ts. Writes sign the body hash too (_shared/sbbhqSignature.ts)
+ * and need Idempotency-Key + X-SBBHQ-Actor (migration 20261210000500).
  * Deploy with verify_jwt = false for this function (the signature is its auth).
  *
  * Env:
  *   SBBHQ_FEDERATION_SECRET   required, >= 32 chars (same value as the center's PepTalk connector secret)
  *   SBBHQ_TIER_PRICES_CENTS   optional, e.g. {"plus":999,"pro":1999} — PepTalk's own monthly prices; omit = mrrCents null
  *   SBBHQ_SHARE_EMAILS        optional, "true" only if the partners agreed to share member emails
+ *   SQUARE_ACCESS_TOKEN, SQUARE_ENV, SQUARE_LOCATION_ID   (already set for square-*; admin money routes)
  *   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (provided by Supabase)
  */
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { verifySignature } from '../_shared/sbbhqSignature.ts';
+import { serveAdmin } from '../_shared/sbbhqAdmin.ts';
+import { adminDeps } from './adminDeps.ts';
 
-const WINDOW_S = 300;
 const SECRET = Deno.env.get('SBBHQ_FEDERATION_SECRET') ?? '';
 const SHARE_EMAILS = Deno.env.get('SBBHQ_SHARE_EMAILS') === 'true';
 const PRICES: Record<string, number> | null = (() => {
@@ -30,27 +37,15 @@ const db = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABA
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 
-async function hmacHex(secret: string, msg: string): Promise<string> {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg));
-  return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let d = 0;
-  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return d === 0;
-}
-
-/** "<ts>\n<METHOD>\n<path?query>", where path is the part after /functions/v1/sbbhq-federation. */
-async function verified(req: Request, url: URL, pathAndQuery: string): Promise<boolean> {
-  const ts = req.headers.get('x-sbbhq-timestamp') ?? '';
-  const sig = (req.headers.get('x-sbbhq-signature') ?? '').toLowerCase();
-  if (!/^\d{9,12}$/.test(ts) || !/^[0-9a-f]{64}$/.test(sig)) return false;
-  if (Math.abs(Date.now() / 1000 - Number(ts)) > WINDOW_S) return false;
-  const want = await hmacHex(SECRET, `${ts}\n${req.method.toUpperCase()}\n${pathAndQuery}`);
-  return constantTimeEqual(want, sig);
+/** GET reads: "<ts>\n<METHOD>\n<path?query>", where path is the part after /functions/v1/sbbhq-federation. */
+function verified(req: Request, _url: URL, pathAndQuery: string): Promise<boolean> {
+  return verifySignature({
+    secret: SECRET,
+    method: req.method,
+    pathAndQuery,
+    timestamp: req.headers.get('x-sbbhq-timestamp'),
+    signature: req.headers.get('x-sbbhq-signature'),
+  });
 }
 
 type Sub = { user_id: string; tier: string; platform: string | null; expires_at: string | null; created_at: string };
@@ -160,12 +155,22 @@ async function members(url: URL) {
   });
 }
 
+const ADMIN = adminDeps(db, SECRET, SHARE_EMAILS);
+
 Deno.serve(async (req) => {
-  if (req.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
-  if (SECRET.length < 32) return json({ error: 'federation_disabled' }, 503);
   const url = new URL(req.url);
   // Path after the function name, e.g. "/summary".
   const path = url.pathname.replace(/^.*\/sbbhq-federation/, '') || '/';
+  if (path === '/admin' || path.startsWith('/admin/')) {
+    try {
+      return await serveAdmin(ADMIN, req, path, url);
+    } catch (e) {
+      console.error(JSON.stringify({ scope: 'sbbhq-federation-admin', msg: (e as Error).message }));
+      return json({ error: 'server_error' }, 500);
+    }
+  }
+  if (req.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
+  if (SECRET.length < 32) return json({ error: 'federation_disabled' }, 503);
   const pathAndQuery = `${path}${url.search}`;
   if (!(await verified(req, url, pathAndQuery))) return json({ error: 'unauthorized' }, 401);
   try {

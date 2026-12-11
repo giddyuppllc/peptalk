@@ -23,8 +23,11 @@ describe('web subscription cancel', () => {
   it('square-cancel only cancels the caller\'s own web rows, from the JWT', () => {
     const src = read('supabase/functions/square-cancel/index.ts');
     expect(src).toContain("auth.getUser()");
-    expect(src).toContain(".eq('user_id', user.id)");
-    expect(src).toContain(".eq('platform', 'web')");
+    // The row query is shared with the SBB HQ admin cancel (_shared/squareCancel.ts).
+    expect(src).toContain('cancellableWebSubs(admin, user.id)');
+    const shared = read('supabase/functions/_shared/squareCancel.ts');
+    expect(shared).toContain(".eq('user_id', userId)");
+    expect(shared).toContain(".eq('platform', 'web')");
     // The Square call itself lives in the shared helper delete-user uses too.
     expect(src).toContain("from '../_shared/squareCancel.ts'");
     expect(src).toContain('cancelSquareSubscriptions(');

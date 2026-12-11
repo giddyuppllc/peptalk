@@ -76,3 +76,23 @@ export async function cancelSquareSubscriptions(
   }
   return results;
 }
+
+// deno-lint-ignore no-explicit-any
+type AdminClient = { from: (table: string) => any };
+
+/**
+ * A member's web subscriptions that Square can still bill -- the rows the
+ * cancel button (square-cancel) and the SBB HQ admin cancel both send to
+ * cancelSquareSubscriptions. A subscription whose first payment is still
+ * processing is inactive but alive at Square -- it must be cancellable too, or
+ * Square keeps billing it (payment_state from migration 20261210000300).
+ */
+export function cancellableWebSubs(admin: AdminClient, userId: string) {
+  return admin
+    .from('subscriptions')
+    .select('id, product_id, original_transaction_id, expires_at')
+    .eq('user_id', userId)
+    .eq('platform', 'web')
+    .or('is_active.eq.true,payment_state.eq.pending')
+    .not('original_transaction_id', 'is', null);
+}

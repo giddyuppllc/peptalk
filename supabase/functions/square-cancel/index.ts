@@ -15,7 +15,7 @@
  */
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { reportError } from '../_shared/sentry.ts';
-import { cancelSquareSubscriptions, squareBase } from '../_shared/squareCancel.ts';
+import { cancelSquareSubscriptions, cancellableWebSubs, squareBase } from '../_shared/squareCancel.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SUPABASE_ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
@@ -44,16 +44,8 @@ Deno.serve(async (req) => {
     if (!SQUARE_ACCESS_TOKEN) return json({ error: 'Square is not configured.' }, 503);
 
     const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
-    const { data: rows, error } = await admin
-      .from('subscriptions')
-      .select('id, product_id, original_transaction_id, expires_at')
-      .eq('user_id', user.id)
-      .eq('platform', 'web')
-      // A subscription whose first payment is still processing is inactive
-      // but alive at Square -- it must be cancellable too, or Square keeps
-      // billing it (payment_state from migration 20261210000300).
-      .or('is_active.eq.true,payment_state.eq.pending')
-      .not('original_transaction_id', 'is', null);
+    // Same rows the SBB HQ admin cancel uses (_shared/squareCancel.ts).
+    const { data: rows, error } = await cancellableWebSubs(admin, user.id);
     if (error) return json({ error: 'Could not look up your subscription.' }, 500);
     if (!rows?.length) return json({ error: 'No active web subscription to cancel.' }, 404);
 
